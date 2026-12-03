@@ -39,7 +39,17 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 _REAL_POPEN = subprocess.Popen
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-_BANNER_TAG_RE = re.compile(r"^\[[A-Za-z][A-Za-z0-9_.:@-]*\]")
+_SUPPORTED_BANNER_RE = re.compile(
+    r"^(?:"
+    r"\[PM2\] Spawning PM2 daemon(?: with pm2_home=[^\r\n\[\]\{\}]+)?"
+    r"|\[PM2\] PM2 Successfully daemonized"
+    r"|>>>> In-memory PM2 is out-of-date(?:, do:)?"
+    r"|>>>> \$ pm2 update"
+    r"|In memory PM2 version: [0-9A-Za-z._+-]+"
+    r"|Local PM2 version: [0-9A-Za-z._+-]+"
+    r")$"
+)
+_WIN_PIPE_EOF_ERRORS = frozenset({109, 38})  # ERROR_BROKEN_PIPE (109), ERROR_HANDLE_EOF (38)
 
 
 class Pm2OutputTooLargeError(ValueError):
@@ -107,6 +117,18 @@ def _close_proc_handles(proc):
                 pass
 
 
+def _close_stream(proc, attr_name, stream):
+    try:
+        stream.close()
+    except OSError:
+        pass
+    setattr(proc, attr_name, None)
+
+
+def _is_win_pipe_eof(exc):
+    return getattr(exc, "winerror", None) in _WIN_PIPE_EOF_ERRORS
+
+
 def _capture_nt(proc, timeout, max_bytes, bufs):
     deadline = time.monotonic() + max(0.0, float(timeout))
     idle_exit_deadline = None
@@ -125,12 +147,10 @@ def _capture_nt(proc, timeout, max_bytes, bufs):
                 try:
                     handle = msvcrt.get_osfhandle(stream.fileno())
                     avail, _ = _winapi.PeekNamedPipe(handle, 0)
-                except OSError:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-                    setattr(proc, attr_name, None)
+                except OSError as exc:
+                    if not _is_win_pipe_eof(exc):
+                        raise
+                    _close_stream(proc, attr_name, stream)
                     streams.pop(key, None)
                     break
                 if avail <= 0:
@@ -138,15 +158,15 @@ def _capture_nt(proc, timeout, max_bytes, bufs):
                 to_read = min(avail, READ_CHUNK_BYTES, max_bytes - total + 1)
                 try:
                     chunk, _ = _winapi.ReadFile(handle, to_read)
-                except OSError:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-                    setattr(proc, attr_name, None)
+                except OSError as exc:
+                    if not _is_win_pipe_eof(exc):
+                        raise
+                    _close_stream(proc, attr_name, stream)
                     streams.pop(key, None)
                     break
                 if not chunk:
+                    _close_stream(proc, attr_name, stream)
+                    streams.pop(key, None)
                     break
                 bufs[key].extend(chunk)
                 total += len(chunk)
@@ -165,11 +185,7 @@ def _capture_nt(proc, timeout, max_bytes, bufs):
                 idle_exit_deadline = now + POST_EXIT_GRACE
             elif now >= idle_exit_deadline:
                 for _, (attr_name, stream) in list(streams.items()):
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-                    setattr(proc, attr_name, None)
+                    _close_stream(proc, attr_name, stream)
                 streams.clear()
                 break
         remaining = deadline - now
@@ -217,17 +233,13 @@ def _capture_posix(proc, timeout, max_bytes, bufs):
                     to_read = min(READ_CHUNK_BYTES, max_bytes - total + 1)
                     try:
                         chunk = os.read(stream.fileno(), to_read)
+                    except InterruptedError:
+                        continue
                     except BlockingIOError:
                         break
-                    except OSError:
-                        chunk = b""
                     if not chunk:
                         sel.unregister(stream)
-                        try:
-                            stream.close()
-                        except OSError:
-                            pass
-                        setattr(proc, attr_name, None)
+                        _close_stream(proc, attr_name, stream)
                         break
                     bufs[key].extend(chunk)
                     total += len(chunk)
@@ -249,11 +261,7 @@ def _capture_posix(proc, timeout, max_bytes, bufs):
                         _, attr_name = sel_key.data
                         stream = sel_key.fileobj
                         sel.unregister(stream)
-                        try:
-                            stream.close()
-                        except OSError:
-                            pass
-                        setattr(proc, attr_name, None)
+                        _close_stream(proc, attr_name, stream)
                     break
     finally:
         sel.close()
@@ -325,7 +333,7 @@ def pm2(*args, timeout=120, capture=None, max_output_bytes=None):
         _kill_tree(proc)
         try:
             out, err = _capture_pipes(proc, timeout=DRAIN_TIMEOUT, max_bytes=limit, bufs=bufs)
-        except (subprocess.TimeoutExpired, Pm2OutputTooLargeError):
+        except (subprocess.TimeoutExpired, Pm2OutputTooLargeError, OSError):
             try:
                 proc.wait(timeout=0.2)
             except subprocess.TimeoutExpired:
@@ -362,29 +370,36 @@ def _parse_jlist(out):
         raise ValueError("pm2 jlist output must be a string")
     if len(out) > MAX_OUTPUT_BYTES or len(out.encode("utf-8", errors="replace")) > MAX_OUTPUT_BYTES:
         raise Pm2OutputTooLargeError(f"pm2 jlist output exceeded {MAX_OUTPUT_BYTES} bytes")
-    clean = _ANSI_RE.sub("", out)
-    start = None
     pos = 0
-    for line in clean.splitlines(keepends=True):
-        stripped = line.lstrip()
-        if stripped.startswith("[") and not _BANNER_TAG_RE.match(stripped):
-            start = pos + (len(line) - len(stripped))
+    for line in out.splitlines(keepends=True):
+        if not line.endswith("\n"):
             break
-        pos += len(line)
-    if start is None:
-        raise ValueError("no top-level JSON array in pm2 jlist output")
+        plain = _ANSI_RE.sub("", line.rstrip("\r\n")).strip()
+        if not plain or _SUPPORTED_BANNER_RE.fullmatch(plain):
+            pos += len(line)
+            continue
+        break
+    payload = out[pos:].lstrip()
+    if not payload.startswith("["):
+        raise ValueError("pm2 jlist output must start with a top-level JSON array")
     try:
-        procs, end = json.JSONDecoder().raw_decode(clean, start)
+        procs, end = json.JSONDecoder().raw_decode(payload, 0)
     except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError("invalid or truncated pm2 jlist JSON") from exc
-    if not isinstance(procs, list) or not all(
-        isinstance(x, dict) and ("pm2_env" in x or "name" in x) for x in procs
-    ):
-        raise ValueError("pm2 jlist JSON is not a valid process list")
-    for line in clean[end:].splitlines():
-        s = line.strip()
-        if s and not (_BANNER_TAG_RE.match(s) or s.startswith(">>>>")):
-            raise ValueError("unexpected trailing data after pm2 jlist JSON")
+    if payload[end:].strip():
+        raise ValueError("unexpected trailing data after pm2 jlist JSON")
+    if not isinstance(procs, list):
+        raise ValueError("pm2 jlist JSON is not a list")
+    for item in procs:
+        if not isinstance(item, dict):
+            raise ValueError("pm2 jlist entry must be an object")
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("pm2 jlist entry missing valid name")
+        env = item.get("pm2_env")
+        status = env.get("status") if isinstance(env, dict) else None
+        if not isinstance(status, str) or not status.strip():
+            raise ValueError(f"pm2 jlist entry {name!r} missing valid pm2_env.status")
     return procs
 
 

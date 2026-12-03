@@ -1241,6 +1241,177 @@ class WatchdogProcessTests(unittest.TestCase):
             self.assertEqual(out_s, "[]")
             self.assertEqual(err_s, "")
 
+    def test_9_nonstandard_json_constants_rejected_and_route_main_to_resurrect(self):
+        import json
+
+        data_dir = self.dir / "data9"
+        log_file = data_dir / "watchdog.log"
+        strikes_file = data_dir / "watchdog-strikes"
+
+        invalid_decode_samples = [
+            '[{"name":"other","pm2_env":{"status":"online"},"counter":NaN}]',
+            '[{"name":"other","pm2_env":{"status":"online"},"counter":Infinity}]',
+            '[{"name":"other","pm2_env":{"status":"online"},"counter":-Infinity}]',
+            '[{"name":"jj-review-inbox","pm2_env":{"status":"online"},"monit":{"cpu":NaN}}]',
+            '[{"name":"jj-review-inbox","pm2_env":{"status":"online"},"monit":{"cpu":Infinity}}]',
+            '[{"name":"jj-review-inbox","pm2_env":{"status":"online"},"monit":{"memory":-Infinity}}]',
+            '[PM2] Spawning PM2 daemon\n[{"name":"other","pm2_env":{"status":"online"},"x":-Infinity}]\n',
+            "[NaN]",
+            "[Infinity]",
+            "[-Infinity]",
+            '[{"name":"other","pm2_env":{"status":"online"},"counter":1e500}]',
+            '[{"name":"other","pm2_env":{"status":"online"},"counter":-1e500}]',
+            '[{"name":"other","pm2_env":{"status":"online"},"note":"bad\tchar"}]',
+            '[{"name":"other","pm2_env":{"status":"online"},"note":"bad\x00char"}]',
+        ]
+        invalid_ws_samples = [
+            "[]\x1c",
+            "[]\x0c",
+            "[]\x0b",
+            "[]\x1f",
+            "[]\xa0",
+            "[]\u2028",
+            "\x1c[]",
+            "\x0c[]",
+            "\xa0[]",
+            "\x1f\n[]\n",
+            "\xa0\n[]\n",
+            "[PM2] Spawning PM2 daemon with pm2_home=C:\\pm2\x00bad\n[]\n",
+        ]
+
+        for sample in invalid_decode_samples:
+            with self.subTest(phase="unit_decode", sample=sample):
+                with self.assertRaisesRegex(ValueError, "invalid or truncated pm2 jlist JSON"):
+                    watchdog._parse_jlist(sample)
+                with mock.patch.object(
+                    watchdog,
+                    "pm2",
+                    return_value=subprocess.CompletedProcess(["pm2", "jlist"], 0, sample, ""),
+                ):
+                    with self.assertRaisesRegex(ValueError, "invalid or truncated pm2 jlist JSON"):
+                        watchdog.app_status()
+
+        for sample in invalid_ws_samples:
+            with self.subTest(phase="unit_ws", sample=sample):
+                with self.assertRaises(ValueError):
+                    watchdog._parse_jlist(sample)
+                with mock.patch.object(
+                    watchdog,
+                    "pm2",
+                    return_value=subprocess.CompletedProcess(["pm2", "jlist"], 0, sample, ""),
+                ):
+                    with self.assertRaises(ValueError):
+                        watchdog.app_status()
+
+        for sample in [*invalid_decode_samples, *invalid_ws_samples]:
+            with self.subTest(phase="main_routing", sample=sample):
+                log_file.unlink(missing_ok=True)
+                calls = []
+
+                def fake_pm2(*args, **_kwargs):
+                    calls.append(args)
+                    if args and args[0] == "jlist":
+                        return subprocess.CompletedProcess(["pm2", "jlist"], 0, sample, "")
+                    return subprocess.CompletedProcess(["pm2", *(str(a) for a in args)], 0, None, None)
+
+                with (
+                    mock.patch.object(watchdog, "DATA", data_dir),
+                    mock.patch.object(watchdog, "LOG", log_file),
+                    mock.patch.object(watchdog, "STRIKES", strikes_file),
+                    mock.patch.object(watchdog, "answers", return_value=True),
+                    mock.patch.object(watchdog, "pm2", side_effect=fake_pm2),
+                ):
+                    watchdog.strikes(1)
+                    rc = watchdog.main()
+                    self.assertEqual(
+                        [c[0] for c in calls],
+                        ["jlist", "resurrect"],
+                        f"non-RFC8259 constant/float/ws must route main() to resurrect, NEVER start: {sample!r} -> {calls!r}",
+                    )
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(watchdog.strikes(), 0)
+                    self.assertIn(
+                        "pm2 not answering (ValueError); pm2 resurrect",
+                        log_file.read_text(encoding="utf-8"),
+                    )
+
+        # Real subprocess PM2 wrapper E2E across NaN, Infinity, -Infinity, and overflowed floats
+        token_file = self.dir / "const_token.txt"
+        invocations_file = self.dir / "const_invocations.jsonl"
+        fake_pm2_py = self.dir / "const_pm2.py"
+        fake_pm2_py.write_text(
+            "import json, pathlib, sys\n"
+            "import _test_child_hook\n"
+            f"_test_child_hook.register({str(self.pids_file)!r})\n"
+            f"inv = pathlib.Path({str(invocations_file)!r})\n"
+            f"tok_path = pathlib.Path({str(token_file)!r})\n"
+            "args = sys.argv[1:]\n"
+            "with inv.open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(args) + '\\n')\n"
+            "cmd = args[0] if args else ''\n"
+            "if cmd == 'jlist':\n"
+            "    tok = tok_path.read_text(encoding='utf-8').strip()\n"
+            "    sys.stdout.write('[{\"name\":\"other\",\"pm2_env\":{\"status\":\"online\"},\"counter\":' + tok + '}]\\n')\n"
+            "    sys.stdout.flush()\n"
+            "    sys.exit(0)\n"
+            "if cmd == 'resurrect':\n"
+            "    sys.exit(0)\n"
+            "sys.exit(99)\n",
+            encoding="utf-8",
+        )
+        wrapper = _make_wrapper(self.dir, fake_pm2_py)
+
+        for tok in ("NaN", "Infinity", "-Infinity", "1e500", "-1e500"):
+            with self.subTest(phase="subprocess_e2e", token=tok):
+                token_file.write_text(tok, encoding="utf-8")
+                invocations_file.unlink(missing_ok=True)
+                log_file.unlink(missing_ok=True)
+                with (
+                    mock.patch.object(watchdog, "DATA", data_dir),
+                    mock.patch.object(watchdog, "LOG", log_file),
+                    mock.patch.object(watchdog, "STRIKES", strikes_file),
+                    mock.patch.object(watchdog, "answers", return_value=True),
+                    mock.patch.object(watchdog, "PM2", wrapper),
+                ):
+                    watchdog.strikes(2)
+                    rc = watchdog.main()
+                    recorded = [
+                        json.loads(line)
+                        for line in invocations_file.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                    self.assertEqual(
+                        recorded,
+                        [["jlist"], ["resurrect"]],
+                        f"real subprocess main() must call jlist then resurrect (never start) for {tok}: {recorded!r}",
+                    )
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(watchdog.strikes(), 0)
+
+        # Defense-in-depth: log() with lone UTF-16 surrogate escapes safely without UnicodeEncodeError
+        with (
+            mock.patch.object(watchdog, "DATA", data_dir),
+            mock.patch.object(watchdog, "LOG", log_file),
+        ):
+            log_file.unlink(missing_ok=True)
+            watchdog.log("surrogate-\ud800-safe")
+            self.assertIn("surrogate-\\ud800-safe", log_file.read_text(encoding="utf-8"))
+
+        # Valid finite numbers and string literals containing NaN/Infinity must still be accepted
+        valid_sample = (
+            '[{"name":"other","pm2_env":{"status":"online","note":"NaN Infinity -Infinity"},'
+            '"cpu":0.0,"mem":1e6,"delta":-2.5e-4,"restarts":3}]'
+        )
+        parsed = watchdog._parse_jlist(valid_sample)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["name"], "other")
+        with mock.patch.object(
+            watchdog,
+            "pm2",
+            return_value=subprocess.CompletedProcess(["pm2", "jlist"], 0, valid_sample, ""),
+        ):
+            self.assertIsNone(watchdog.app_status())
+
 
 if __name__ == "__main__":
     unittest.main()

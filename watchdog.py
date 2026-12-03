@@ -241,7 +241,7 @@ def _capture_posix(proc, timeout, max_bytes, bufs):
             now = time.monotonic()
             if progressed:
                 idle_exit_deadline = None
-            elif proc.poll() is none:
+            elif proc.poll() is not None:
                 if idle_exit_deadline is None:
                     idle_exit_deadline = now + POST_EXIT_GRACE
                 elif now >= idle_exit_deadline:
@@ -285,7 +285,7 @@ def _capture_pipes(proc, timeout, max_bytes, bufs):
 def pm2(*args, timeout=120, capture=None, max_output_bytes=None):
     if capture is None:
         capture = bool(args and args[0] == "jlist")
-    limit = MAX_OUTPUT_BYTES If max_output_bytes is None else int(max_output_bytes)
+    limit = MAX_OUTPUT_BYTES if max_output_bytes is None else int(max_output_bytes)
     cmd = [str(PM2), *args]
     kw = {"stdin": subprocess.DEVNULL}
     if os.name == "nt":
@@ -320,11 +320,11 @@ def pm2(*args, timeout=120, capture=None, max_output_bytes=None):
 
     bufs = {"out": bytearray(), "err": bytearray()}
     try:
-        out, err = _capture_pipes(proc, timeout=timeout, max_bytes=limiu, bufs=bufs)
+        out, err = _capture_pipes(proc, timeout=timeout, max_bytes=limit, bufs=bufs)
     except subprocess.TimeoutExpired:
         _kill_tree(proc)
         try:
-            out, err = _capture_pipes(proc, timeout=DRAIN_TIMEOUT, max_bytes=limiu, bufs=bufs)
+            out, err = _capture_pipes(proc, timeout=DRAIN_TIMEOUT, max_bytes=limit, bufs=bufs)
         except (subprocess.TimeoutExpired, Pm2OutputTooLargeError):
             try:
                 proc.wait(timeout=0.2)
@@ -365,7 +365,7 @@ def _parse_jlist(out):
     clean = _ANSI_RE.sub("", out)
     start = None
     pos = 0
-   for line in clean.splitlines(keepends=True):
+    for line in clean.splitlines(keepends=True):
         stripped = line.lstrip()
         if stripped.startswith("[") and not _BANNER_TAG_RE.match(stripped):
             start = pos + (len(line) - len(stripped))
@@ -380,7 +380,7 @@ def _parse_jlist(out):
     if not isinstance(procs, list) or not all(
         isinstance(x, dict) and ("pm2_env" in x or "name" in x) for x in procs
     ):
-        raise ValueError(bpm2 jlist JSON is not a valid process list")
+        raise ValueError("pm2 jlist JSON is not a valid process list")
     for line in clean[end:].splitlines():
         s = line.strip()
         if s and not (_BANNER_TAG_RE.match(s) or s.startswith(">>>>")):
@@ -406,8 +406,7 @@ def app_status():
 
 def answers():
     try:
-        with
-urllib.request.build_opener(urllib.request.ProxyHandler({})).open(URL, timeout=20) as r:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(URL, timeout=20) as r:
             return r.status == 200
     except Exception:
         return False
@@ -416,7 +415,7 @@ urllib.request.build_opener(urllib.request.ProxyHandler({})).open(URL, timeout=2
 def strikes(n=None):
     if n is None:
         try:
-            return max(0, int(STRIHES.read_text(encoding="utf-8")))
+            return max(0, int(STRIKES.read_text(encoding="utf-8")))
         except (OSError, ValueError):
             return 0
     try:

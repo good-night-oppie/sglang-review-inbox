@@ -137,7 +137,7 @@ if os.name == "nt":
 
         def active_pids(self) -> list[int]:
             if not self.handle:
-                return []
+                raise RuntimeError("Job object handle is closed")
             cap = 64
             while True:
                 class _PID_LIST(ctypes.Structure):
@@ -160,10 +160,10 @@ if os.name == "nt":
                     count = int(buf.NumberOfProcessIdsInList)
                     return [int(buf.ProcessIdList[i]) for i in range(count)]
                 err = ctypes.get_last_error()
-                if err == _ERROR_MORE_DATA and cap < 4096:
+                if err == _ERROR_MORE_DATA and cap < 65536:
                     cap *= 2
                     continue
-                return []
+                raise ctypes.WinError(err)
 
         def terminate(self):
             if self.handle:
@@ -743,12 +743,18 @@ class WatchdogProcessTests(unittest.TestCase):
 
         cold_banner = "[PM2] Spawning PM2 daemon with pm2_home=C:\\pm2\n[PM2] PM2 Successfully daemonized\n[]\n"
         ansi_banner = '\x1b[31m\x1b[1m>>>> In-memory PM2 is out-of-date\x1b[0m\n[{"name": "jj-review-inbox", "pm2_env": {"status": "online"}}]\n'
-        trailing_nested = '[{"name": "jj-review-inbox", "pm2_env": {"status": "online", "args": []}}]\n[PM2] trailing notice\n'
+        update_banner = (
+            "\x1b[31m>>>> In-memory PM2 is out-of-date, do:\n"
+            ">>>> $ pm2 update\x1b[39m\n"
+            "In memory PM2 version: 5.3.0\n"
+            "Local PM2 version: 5.4.2\n"
+            '[{"name": "jj-review-inbox", "pm2_env": {"status": "online", "args": []}}]\n'
+        )
         with mock.patch.object(watchdog, "pm2", return_value=subprocess.CompletedProcess(["pm2", "jlist"], 0, cold_banner, "")):
             self.assertIsNone(watchdog.app_status())
         with mock.patch.object(watchdog, "pm2", return_value=subprocess.CompletedProcess(["pm2", "jlist"], 0, ansi_banner, "")):
             self.assertEqual(watchdog.app_status(), "online")
-        with mock.patch.object(watchdog, "pm2", return_value=subprocess.CompletedProcess(["pm2", "jlist"], 0, trailing_nested, "")):
+        with mock.patch.object(watchdog, "pm2", return_value=subprocess.CompletedProcess(["pm2", "jlist"], 0, update_banner, "")):
             self.assertEqual(watchdog.app_status(), "online")
 
         with (
@@ -853,6 +859,21 @@ class WatchdogProcessTests(unittest.TestCase):
         truncated_samples = [
             '[{"args":[]',
             '[PM2] Spawning PM2 daemon\n[{"args":[]',
+            '{\n"args":\n[]',
+            '[PM2] [{"args":\n[]',
+            '[PM2] Spawning PM2 daemon with pm2_home=C:\\pm2[{"args":\n[]',
+            '[PM2] Spawning PM2 daemon',
+            '[bogus] leading banner\n[]\n',
+            'unexpected prefix\n[]\n',
+            '[]\n[bogus] trailing garbage',
+            '[]\n[PM2] PM2 Successfully daemonized\n',
+            '[]\n>>>> trailing notice\n',
+            '[{"pm2_env":{}}]',
+            '[{"pm2_env":{"status":"online"}}]',
+            '[{"name":"","pm2_env":{"status":"online"}}]',
+            '[{"name":"   ","pm2_env":{"status":"online"}}]',
+            '[{"name":123,"pm2_env":{"status":"online"}}]',
+            '[{"name":"other","pm2_env":{}}]',
             '[{"name": "other", "pm2_env": {"status": "online"}}, {"name": "jj-review-inbox"',
             '[]\n[{"name": "jj-review-inbox"',
             '[{"args": []}]',
@@ -1046,6 +1067,179 @@ class WatchdogProcessTests(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 bystander.kill()
                 bystander.wait(timeout=3)
+
+    def test_8_pipe_io_errors_raise_instead_of_truncating_as_eof_and_job_query_errors_surface(self):
+        import errno
+
+        data_dir = self.dir / "data8"
+        log_file = data_dir / "watchdog.log"
+        strikes_file = data_dir / "watchdog-strikes"
+
+        if os.name == "nt":
+            io_py = self.dir / "short_jlist.py"
+            io_py.write_text(
+                "import sys\n"
+                "import _test_child_hook\n"
+                f"_test_child_hook.register({str(self.pids_file)!r})\n"
+                "mode = sys.argv[1] if len(sys.argv) > 1 else 'jlist'\n"
+                "if mode == 'jlist':\n"
+                "    sys.stdout.write('[]\\n')\n"
+                "    sys.stdout.flush()\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            wrapper = _make_wrapper(self.dir, io_py)
+
+            # 1) Windows PeekNamedPipe unexpected OSError (winerror=5 != ERROR_BROKEN_PIPE 109) after partial "[]" read
+            real_read = watchdog._winapi.ReadFile
+            seen_first_chunk = {"done": False}
+            real_peek = watchdog._winapi.PeekNamedPipe
+
+            def faulty_peek(handle, size=0):
+                if seen_first_chunk["done"]:
+                    raise OSError(errno.EACCES, "Access is denied", None, 5)
+                return real_peek(handle, size)
+
+            def tracking_read(handle, to_read):
+                data, err = real_read(handle, to_read)
+                if data:
+                    seen_first_chunk["done"] = True
+                return data, err
+
+            with (
+                mock.patch.object(watchdog, "PM2", wrapper),
+                mock.patch.object(watchdog._winapi, "PeekNamedPipe", side_effect=faulty_peek),
+                mock.patch.object(watchdog._winapi, "ReadFile", side_effect=tracking_read),
+            ):
+                with self.assertRaises(OSError, msg="unexpected PeekNamedPipe OSError must not be swallowed as EOF"):
+                    watchdog.pm2("jlist", timeout=5.0)
+
+            # 2) Windows ReadFile unexpected OSError (winerror=6 != ERROR_BROKEN_PIPE 109) -> main() must resurrect, NEVER start
+            calls = []
+            orig_pm2 = watchdog.pm2
+
+            def tracked_pm2(*args, **kwargs):
+                calls.append(args)
+                return orig_pm2(*args, **kwargs)
+
+            with (
+                mock.patch.object(watchdog, "DATA", data_dir),
+                mock.patch.object(watchdog, "LOG", log_file),
+                mock.patch.object(watchdog, "STRIKES", strikes_file),
+                mock.patch.object(watchdog, "PM2", wrapper),
+                mock.patch.object(watchdog, "pm2", side_effect=tracked_pm2),
+                mock.patch.object(
+                    watchdog._winapi,
+                    "ReadFile",
+                    side_effect=OSError(errno.EBADF, "The handle is invalid", None, 6),
+                ),
+            ):
+                rc = watchdog.main()
+                self.assertEqual(rc, 0)
+                self.assertEqual(
+                    [c[0] for c in calls],
+                    ["jlist", "resurrect"],
+                    f"pipe ReadFile OSError must trigger resurrect, NEVER start: {calls!r}",
+                )
+
+            # 3) _WinTestJob.active_pids() must fail loudly on query error or closed handle instead of returning []
+            aux_job = _WinTestJob()
+            try:
+                self.assertEqual(aux_job.active_pids(), [])
+                def fail_query(*_a):
+                    ctypes.set_last_error(5)
+                    return 0
+
+                with mock.patch.object(_K32, "QueryInformationJobObject", side_effect=fail_query):
+                    with self.assertRaises(OSError, msg="active_pids must raise on QueryInformationJobObject failure"):
+                        aux_job.active_pids()
+            finally:
+                aux_job.close()
+            with self.assertRaises(RuntimeError, msg="active_pids on closed job handle must raise RuntimeError"):
+                aux_job.active_pids()
+
+        # 4) POSIX _capture_posix unit check: EIO after partial "[]" must raise OSError, while BlockingIOError + b"" succeeds
+        class _FakeStream:
+            def __init__(self, fd):
+                self._fd = fd
+                self.closed = False
+
+            def fileno(self):
+                return self._fd
+
+            def close(self):
+                self.closed = True
+
+        class _FakeKey:
+            def __init__(self, fileobj, data):
+                self.fileobj = fileobj
+                self.data = data
+
+        class _FakeSelector:
+            def __init__(self):
+                self._map = {}
+
+            def register(self, fileobj, events, data=None):
+                self._map[fileobj] = _FakeKey(fileobj, data)
+
+            def unregister(self, fileobj):
+                self._map.pop(fileobj, None)
+
+            def get_map(self):
+                return self._map
+
+            def select(self, timeout=None):
+                return [(k, 1) for k in list(self._map.values())]
+
+            def close(self):
+                self._map.clear()
+
+        class _DummyProc:
+            def __init__(self):
+                self.args = ["pm2", "jlist"]
+                self.stdout = _FakeStream(10)
+                self.stderr = _FakeStream(11)
+                self.returncode = 0
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        fake_sel_mod = type("FakeSelectors", (), {"DefaultSelector": _FakeSelector, "EVENT_READ": 1})
+        read_seq_err = {10: [b"[]", OSError(errno.EIO, "Input/output error")], 11: [b""]}
+
+        def fake_os_read_err(fd, n):
+            item = read_seq_err[fd].pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        with (
+            mock.patch.object(watchdog, "selectors", fake_sel_mod, create=True),
+            mock.patch.object(watchdog.os, "set_blocking", lambda fd, flag: None, create=True),
+            mock.patch.object(watchdog.os, "read", side_effect=fake_os_read_err),
+        ):
+            with self.assertRaises(OSError, msg="_capture_posix must raise on unexpected OSError(EIO), not treat as EOF"):
+                watchdog._capture_posix(_DummyProc(), timeout=2.0, max_bytes=4096, bufs={"out": bytearray(), "err": bytearray()})
+
+        read_seq_ok = {10: [b"[", InterruptedError(errno.EINTR, "interrupted"), BlockingIOError(errno.EAGAIN, "again"), b"]", b""], 11: [b""]}
+
+        def fake_os_read_ok(fd, n):
+            item = read_seq_ok[fd].pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        with (
+            mock.patch.object(watchdog, "selectors", fake_sel_mod, create=True),
+            mock.patch.object(watchdog.os, "set_blocking", lambda fd, flag: None, create=True),
+            mock.patch.object(watchdog.os, "read", side_effect=fake_os_read_ok),
+        ):
+            out_s, err_s = watchdog._capture_posix(_DummyProc(), timeout=2.0, max_bytes=4096, bufs={"out": bytearray(), "err": bytearray()})
+            self.assertEqual(out_s, "[]")
+            self.assertEqual(err_s, "")
 
 
 if __name__ == "__main__":

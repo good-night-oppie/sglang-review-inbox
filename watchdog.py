@@ -8,6 +8,7 @@ jj-review-inbox-watchdog (independent of pm2, so it also covers pm2 itself).
 Writes one line to watchdog.log only when it acts or something is wrong.
 """
 import json
+import math
 import os
 import re
 import signal
@@ -39,9 +40,10 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 _REAL_POPEN = subprocess.Popen
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_JSON_WS = " \t\r\n"
 _SUPPORTED_BANNER_RE = re.compile(
     r"^(?:"
-    r"\[PM2\] Spawning PM2 daemon(?: with pm2_home=[^\r\n\[\]\{\}]+)?"
+    r"\[PM2\] Spawning PM2 daemon(?: with pm2_home=[^\x00-\x1f\x7f\[\]\{\}]+)?"
     r"|\[PM2\] PM2 Successfully daemonized"
     r"|>>>> In-memory PM2 is out-of-date(?:, do:)?"
     r"|>>>> \$ pm2 update"
@@ -65,7 +67,7 @@ def log(msg):
             except OSError:
                 pass
         clean = " ".join(str(msg).splitlines())
-        with open(LOG, "a", encoding="utf-8") as f:
+        with open(LOG, "a", encoding="utf-8", errors="backslashreplace") as f:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {clean}\n")
     except OSError:
         pass
@@ -365,28 +367,46 @@ def _recover(label, *args, timeout=120):
     return True
 
 
+def _reject_json_constant(token):
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
+def _parse_finite_float(num_str):
+    val = float(num_str)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float: {num_str}")
+    return val
+
+
 def _parse_jlist(out):
     if not isinstance(out, str):
         raise ValueError("pm2 jlist output must be a string")
     if len(out) > MAX_OUTPUT_BYTES or len(out.encode("utf-8", errors="replace")) > MAX_OUTPUT_BYTES:
         raise Pm2OutputTooLargeError(f"pm2 jlist output exceeded {MAX_OUTPUT_BYTES} bytes")
     pos = 0
-    for line in out.splitlines(keepends=True):
-        if not line.endswith("\n"):
+    while True:
+        nl = out.find("\n", pos)
+        if nl < 0:
             break
-        plain = _ANSI_RE.sub("", line.rstrip("\r\n")).strip()
+        line = out[pos : nl + 1]
+        plain = _ANSI_RE.sub("", line[:-1].rstrip("\r")).strip(" \t")
         if not plain or _SUPPORTED_BANNER_RE.fullmatch(plain):
-            pos += len(line)
+            pos = nl + 1
             continue
         break
-    payload = out[pos:].lstrip()
+    payload = out[pos:].lstrip(_JSON_WS)
     if not payload.startswith("["):
         raise ValueError("pm2 jlist output must start with a top-level JSON array")
+    decoder = json.JSONDecoder(
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_float,
+        strict=True,
+    )
     try:
-        procs, end = json.JSONDecoder().raw_decode(payload, 0)
-    except (json.JSONDecodeError, RecursionError) as exc:
+        procs, end = decoder.raw_decode(payload, 0)
+    except (ValueError, RecursionError) as exc:
         raise ValueError("invalid or truncated pm2 jlist JSON") from exc
-    if payload[end:].strip():
+    if payload[end:].strip(_JSON_WS):
         raise ValueError("unexpected trailing data after pm2 jlist JSON")
     if not isinstance(procs, list):
         raise ValueError("pm2 jlist JSON is not a list")

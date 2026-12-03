@@ -17,6 +17,12 @@ import time
 import urllib.request
 from pathlib import Path
 
+if os.name == "nt":
+    import _winapi
+    import msvcrt
+else:
+    import selectors
+
 DATA = Path.home() / ".cache" / "jj-review-inbox"
 LOG = DATA / "watchdog.log"
 STRIKES = DATA / "watchdog-strikes"
@@ -25,9 +31,19 @@ APP = "jj-review-inbox"
 URL = "http://127.0.0.1:8775/api/state"
 HUNG_STRIKES = 2
 DRAIN_TIMEOUT = 2
+POST_EXIT_GRACE = 0.1
 TASKKILL_TIMEOUT = 15
+MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+READ_CHUNK_BYTES = 65536
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+_REAL_POPEN = subprocess.Popen
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_BANNER_TAG_RE = re.compile(r"^\[[A-Za-z][A-Za-z0-9_.:@-]*\]")
+
+
+class Pm2OutputTooLargeError(ValueError):
+    """Raised when captured pm2 stdout/stderr exceeds MAX_OUTPUT_BYTES."""
 
 
 def log(msg):
@@ -69,25 +85,207 @@ def _kill_tree(proc):
         pass
 
 
-def _detach_pipes(proc):
-    try:
-        proc.wait(timeout=1)
-    except subprocess.TimeoutExpired:
-        pass
-    for th_name, pipe_name in (("stdout_thread", "stdout"), ("stderr_thread", "stderr")):
-        th = getattr(proc, th_name, None)
+def _close_proc_handles(proc):
+    for pipe_name in ("stdin", "stdout", "stderr"):
         pipe = getattr(proc, pipe_name, None)
-        if pipe is not None and (th is None or not th.is_alive()):
+        if pipe is not None:
             try:
                 pipe.close()
             except OSError:
                 pass
-        setattr(proc, pipe_name, None)
+            setattr(proc, pipe_name, None)
+    try:
+        proc.poll()
+    except Exception:
+        pass
+    if os.name == "nt" and getattr(proc, "returncode", None) is not None:
+        handle = getattr(proc, "_handle", None)
+        if handle is not None and hasattr(handle, "Close"):
+            try:
+                handle.Close()
+            except OSError:
+                pass
 
 
-def pm2(*args, timeout=120, capture=None):
+def _capture_nt(proc, timeout, max_bytes, bufs):
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    idle_exit_deadline = None
+    total = len(bufs["out"]) + len(bufs["err"])
+    streams = {}
+    if getattr(proc, "stdout", None) is not None:
+        streams["out"] = ("stdout", proc.stdout)
+    if getattr(proc, "stderr", None) is not None:
+        streams["err"] = ("stderr", proc.stderr)
+
+    while streams:
+        progressed = False
+        for key in list(streams.keys()):
+            attr_name, stream = streams[key]
+            while True:
+                try:
+                    handle = msvcrt.get_osfhandle(stream.fileno())
+                    avail, _ = _winapi.PeekNamedPipe(handle, 0)
+                except OSError:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+                    setattr(proc, attr_name, None)
+                    streams.pop(key, None)
+                    break
+                if avail <= 0:
+                    break
+                to_read = min(avail, READ_CHUNK_BYTES, max_bytes - total + 1)
+                try:
+                    chunk, _ = _winapi.ReadFile(handle, to_read)
+                except OSError:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+                    setattr(proc, attr_name, None)
+                    streams.pop(key, None)
+                    break
+                if not chunk:
+                    break
+                bufs[key].extend(chunk)
+                total += len(chunk)
+                progressed = True
+                if total > max_bytes:
+                    raise Pm2OutputTooLargeError(f"pm2 output exceeded {max_bytes} bytes")
+                if time.monotonic() >= deadline:
+                    break
+        if not streams:
+            break
+        now = time.monotonic()
+        if progressed:
+            idle_exit_deadline = None
+        elif proc.poll() is not None:
+            if idle_exit_deadline is None:
+                idle_exit_deadline = now + POST_EXIT_GRACE
+            elif now >= idle_exit_deadline:
+                for _, (attr_name, stream) in list(streams.items()):
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+                    setattr(proc, attr_name, None)
+                streams.clear()
+                break
+        remaining = deadline - now
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        if not progressed:
+            if proc.poll() is None and getattr(proc, "_handle", None) is not None:
+                wait_ms = max(1, min(10, int(remaining * 1000)))
+                _winapi.WaitForSingleObject(int(proc._handle), wait_ms)
+            else:
+                sleep_cap = remaining if idle_exit_deadline is None else min(remaining, max(0.0, idle_exit_deadline - now))
+                time.sleep(min(0.01, sleep_cap))
+
+    proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+    return (
+        bufs["out"].decode("utf-8", errors="replace"),
+        bufs["err"].decode("utf-8", errors="replace"),
+    )
+
+
+def _capture_posix(proc, timeout, max_bytes, bufs):
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    idle_exit_deadline = None
+    total = len(bufs["out"]) + len(bufs["err"])
+    sel = selectors.DefaultSelector()
+    try:
+        for key, attr_name in (("out", "stdout"), ("err", "stderr")):
+            stream = getattr(proc, attr_name, None)
+            if stream is not None:
+                os.set_blocking(stream.fileno(), False)
+                sel.register(stream, selectors.EVENT_READ, (key, attr_name))
+        while sel.get_map():
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+            wait_s = min(0.05, remaining)
+            if idle_exit_deadline is not None:
+                wait_s = min(wait_s, max(0.0, idle_exit_deadline - now))
+            progressed = False
+            for sel_key, _ in sel.select(timeout=wait_s):
+                key, attr_name = sel_key.data
+                stream = sel_key.fileobj
+                while True:
+                    to_read = min(READ_CHUNK_BYTES, max_bytes - total + 1)
+                    try:
+                        chunk = os.read(stream.fileno(), to_read)
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        sel.unregister(stream)
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                        setattr(proc, attr_name, None)
+                        break
+                    bufs[key].extend(chunk)
+                    total += len(chunk)
+                    progressed = True
+                    if total > max_bytes:
+                        raise Pm2OutputTooLargeError(f"pm2 output exceeded {max_bytes} bytes")
+                    if time.monotonic() >= deadline:
+                        break
+            if not sel.get_map():
+                break
+            now = time.monotonic()
+            if progressed:
+                idle_exit_deadline = None
+            elif proc.poll() is none:
+                if idle_exit_deadline is None:
+                    idle_exit_deadline = now + POST_EXIT_GRACE
+                elif now >= idle_exit_deadline:
+                    for sel_key in list(sel.get_map().values()):
+                        _, attr_name = sel_key.data
+                        stream = sel_key.fileobj
+                        sel.unregister(stream)
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                        setattr(proc, attr_name, None)
+                    break
+    finally:
+        sel.close()
+
+    proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+    return (
+        bufs["out"].decode("utf-8", errors="replace"),
+        bufs["err"].decode("utf-8", errors="replace"),
+    )
+
+
+def _capture_pipes(proc, timeout, max_bytes, bufs):
+    if (
+        not isinstance(proc, _REAL_POPEN)
+        and getattr(proc, "stdout", None) is None
+        and getattr(proc, "stderr", None) is None
+    ):
+        out, err = proc.communicate(timeout=timeout)
+        out_s = out if isinstance(out, str) else (out or b"").decode("utf-8", errors="replace")
+        err_s = err if isinstance(err, str) else (err or b"").decode("utf-8", errors="replace")
+        if len(out_s.encode("utf-8", errors="replace")) + len(err_s.encode("utf-8", errors="replace")) > max_bytes:
+            raise Pm2OutputTooLargeError(f"pm2 output exceeded {max_bytes} bytes")
+        return out_s, err_s
+    if os.name == "nt":
+        return _capture_nt(proc, timeout, max_bytes, bufs)
+    return _capture_posix(proc, timeout, max_bytes, bufs)
+
+
+def pm2(*args, timeout=120, capture=None, max_output_bytes=None):
     if capture is None:
         capture = bool(args and args[0] == "jlist")
+    limit = MAX_OUTPUT_BYTES If max_output_bytes is None else int(max_output_bytes)
     cmd = [str(PM2), *args]
     kw = {"stdin": subprocess.DEVNULL}
     if os.name == "nt":
@@ -95,7 +293,7 @@ def pm2(*args, timeout=120, capture=None):
     else:
         kw["start_new_session"] = True
     if capture:
-        kw.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        kw.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
     else:
         kw.update(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     proc = subprocess.Popen(cmd, **kw)
@@ -111,23 +309,39 @@ def pm2(*args, timeout=120, capture=None):
             raise
         except BaseException:
             _kill_tree(proc)
-            _detach_pipes(proc)
+            try:
+                proc.wait(timeout=DRAIN_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                pass
             raise
+        finally:
+            _close_proc_handles(proc)
         return subprocess.CompletedProcess(proc.args, code, None, None)
+
+    bufs = {"out": bytearray(), "err": bytearray()}
     try:
-        out, err = proc.communicate(timeout=timeout)
+        out, err = _capture_pipes(proc, timeout=timeout, max_bytes=limiu, bufs=bufs)
     except subprocess.TimeoutExpired:
         _kill_tree(proc)
         try:
-            out, err = proc.communicate(timeout=DRAIN_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            _detach_pipes(proc)
-            out, err = None, None
+            out, err = _capture_pipes(proc, timeout=DRAIN_TIMEOUT, max_bytes=limiu, bufs=bufs)
+        except (subprocess.TimeoutExpired, Pm2OutputTooLargeError):
+            try:
+                proc.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                pass
+            out = bufs["out"].decode("utf-8", errors="replace") if bufs["out"] else None
+            err = bufs["err"].decode("utf-8", errors="replace") if bufs["err"] else None
         raise subprocess.TimeoutExpired(proc.args, timeout, output=out, stderr=err)
     except BaseException:
         _kill_tree(proc)
-        _detach_pipes(proc)
+        try:
+            proc.wait(timeout=DRAIN_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            pass
         raise
+    finally:
+        _close_proc_handles(proc)
     return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
 
@@ -143,40 +357,35 @@ def _recover(label, *args, timeout=120):
     return True
 
 
-def _decode_jlist_pass(out, offsets, decoder):
-    parsed = []
-    covered_end = -1
-    for idx in offsets:
-        if idx < covered_end:
-            continue
-        try:
-            procs, end = decoder.raw_decode(out, idx)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(procs, list) and all(
-            isinstance(x, dict) and ("pm2_env" in x or "name" in x) for x in procs
-        ):
-            covered_end = end
-            parsed.append(procs)
-    if parsed:
-        non_empty = [p for p in parsed if p]
-        return non_empty[-1] if non_empty else parsed[-1]
-    return None
-
-
 def _parse_jlist(out):
-    decoder = json.JSONDecoder()
-    line_offsets = [m.end() - 1 for m in re.finditer(r"(?m)^\s*\[", out)]
-    res = _decode_jlist_pass(out, line_offsets, decoder)
-    if res:
-        return res
-    all_offsets = [m.start() for m in re.finditer(r"\[", out)]
-    res2 = _decode_jlist_pass(out, all_offsets, decoder)
-    if res2:
-        return res2
-    if res is not None or res2 is not None:
-        return []
-    raise ValueError("no JSON array in pm2 jlist output")
+    if not isinstance(out, str):
+        raise ValueError("pm2 jlist output must be a string")
+    if len(out) > MAX_OUTPUT_BYTES or len(out.encode("utf-8", errors="replace")) > MAX_OUTPUT_BYTES:
+        raise Pm2OutputTooLargeError(f"pm2 jlist output exceeded {MAX_OUTPUT_BYTES} bytes")
+    clean = _ANSI_RE.sub("", out)
+    start = None
+    pos = 0
+   for line in clean.splitlines(keepends=True):
+        stripped = line.lstrip()
+        if stripped.startswith("[") and not _BANNER_TAG_RE.match(stripped):
+            start = pos + (len(line) - len(stripped))
+            break
+        pos += len(line)
+    if start is None:
+        raise ValueError("no top-level JSON array in pm2 jlist output")
+    try:
+        procs, end = json.JSONDecoder().raw_decode(clean, start)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("invalid or truncated pm2 jlist JSON") from exc
+    if not isinstance(procs, list) or not all(
+        isinstance(x, dict) and ("pm2_env" in x or "name" in x) for x in procs
+    ):
+        raise ValueError(bpm2 jlist JSON is not a valid process list")
+    for line in clean[end:].splitlines():
+        s = line.strip()
+        if s and not (_BANNER_TAG_RE.match(s) or s.startswith(">>>>")):
+            raise ValueError("unexpected trailing data after pm2 jlist JSON")
+    return procs
 
 
 def app_status():
@@ -188,15 +397,17 @@ def app_status():
     for p in procs:
         if isinstance(p, dict) and p.get("name") == APP:
             env = p.get("pm2_env")
-            if not isinstance(env, dict) or "status" not in env:
+            status = env.get("status") if isinstance(env, dict) else None
+            if not isinstance(status, str) or not status.strip():
                 raise ValueError(f"missing pm2_env.status for {APP}")
-            return env["status"]
+            return status
     return None
 
 
 def answers():
     try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(URL, timeout=20) as r:
+        with
+urllib.request.build_opener(urllib.request.ProxyHandler({})).open(URL, timeout=20) as r:
             return r.status == 200
     except Exception:
         return False
@@ -205,7 +416,7 @@ def answers():
 def strikes(n=None):
     if n is None:
         try:
-            return max(0, int(STRIKES.read_text(encoding="utf-8")))
+            return max(0, int(STRIHES.read_text(encoding="utf-8")))
         except (OSError, ValueError):
             return 0
     try:

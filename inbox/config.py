@@ -10,6 +10,10 @@ from pathlib import Path
 PLACEHOLDER = re.compile(r"<[A-Z][A-Z0-9_]*>")
 
 DEFAULTS = {
+    # Deployment-specific verified paths. Empty values fail closed for App calls;
+    # do not commit local usernames/installation paths or credentials.
+    "review_app": {"entry": "", "real_entry": "", "node_executable": "",
+                   "sha256": "02420d37ae7466361919ac7ee1520ad59d9cf1ab45cf6b9540524f4f8c4923b1"},
     # The GitHub account the agent acts as. Empty = whoever `gh` is logged in as.
     "github_login": "",
     # Only PRs in these repos are ever reviewed or touched.

@@ -1,4 +1,10 @@
 {
+  "review_app": {
+    "entry": "",
+    "real_entry": "",
+    "node_executable": "",
+    "sha256": "02420d37ae7466361919ac7ee1520ad59d9cf1ab45cf6b9540524f4f8c4923b1"
+  },
   "github_login": "<YOUR_GITHUB_LOGIN>",
   "repos": [
     "sgl-project/sglang"

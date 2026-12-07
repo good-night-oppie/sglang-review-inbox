@@ -14,7 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from inbox import agent, ci, config as config_module, fixer, github, pipeline as pipeline_module  # noqa: E402
+from inbox import agent, ci, config as config_module, fixer, github  # noqa: E402
 from inbox.db import Store  # noqa: E402
 from inbox.pipeline import Pipeline, anchored, evidence_line, finding_comment, new_side_ranges, plain  # noqa: E402
 from inbox.skill import SkillSync, SkillSyncError, missing_skill_steps  # noqa: E402
@@ -659,6 +659,8 @@ class PipelineTest(unittest.TestCase):
             mock.patch.object(github, "approved_heads", side_effect=lambda *a: self.approved),
             mock.patch.object(github, "comment", side_effect=self.fake_comment),
             mock.patch.object(github, "submit_review", side_effect=self.fake_review),
+            mock.patch.object(github.review_app.Client, "submit", side_effect=lambda r, n, h, b, c, m:
+                              self.fake_review(r, n, h, "COMMENT", b, c)),
             mock.patch.object(agent, "Workspace", FakeWorkspace),
             mock.patch.object(agent, "review", side_effect=self.fake_agent_review),
             mock.patch.object(agent, "verify", side_effect=lambda c, w, f: (
@@ -882,6 +884,8 @@ class AutonomousTest(unittest.TestCase):
             mock.patch.object(github, "approved_heads", side_effect=lambda *a: self.approved),
             mock.patch.object(github, "comment", side_effect=lambda r, n, body: self.writes.append(("comment", body)) or "u"),
             mock.patch.object(github, "submit_review", side_effect=self.fake_review),
+            mock.patch.object(github.review_app.Client, "submit", side_effect=lambda r, n, h, b, c, m:
+                              self.fake_review(r, n, h, "COMMENT", b, c)),
             mock.patch.object(github, "merge", side_effect=lambda *a: self.writes.append(("merge",))),
             mock.patch.object(github, "rerun_test_status", side_effect=lambda *a: self.rerun),
             mock.patch.object(agent, "Workspace", FakeWorkspace),
@@ -1507,7 +1511,7 @@ class AutonomousTest(unittest.TestCase):
         calls = []
         with mock.patch.object(agent, "discuss", side_effect=lambda *a: calls.append(a) or (answer, {})):
             self.advance()
-            card = self.advance()
+            self.advance()
             self.advance()
         self.assertEqual(len(calls), 1)
         self.assertEqual([w for w in self.writes if w[0] == "reply"], [])  # you are never answered
@@ -1762,10 +1766,44 @@ class AutonomousTest(unittest.TestCase):
         self.assertTrue(card["review"]["findings"][0]["raised_before"])  # posted already: not posted again
         self.assertEqual(self.store.count_events("review", 0), 1)  # a carry-over is not a review run
         card = self.advance()
-        self.assertEqual(sum(w[0] == "COMMENT" for w in self.writes), 1)  # nothing new: no second review posted
+        # The new head is not covered by the old head's review: it gets its own still-open COMMENT.
+        self.assertEqual([w[1] for w in self.writes if w[0] == "COMMENT"], [HEAD, NEW_HEAD])
         self.assertEqual((card["stage"], card["stage_reason"]),
-                         ("needs_author", "blocking issues confirmed, already posted, waiting for the author"))
+                         ("needs_author", "blocking issues confirmed, posted on the PR, waiting for the author"))
         self.assertIn("only main was merged in", " ".join(e["message"] for e in self.store.events(self.key, 20)))
+
+    def carried_to_new_head(self):
+        """Head A got a findings COMMENT, the author pushed head B, nothing new was found."""
+        self.reviewed_then_pushed(published=True)
+        with mock.patch.object(FakeWorkspace, "diff_fingerprint", create=True, new=lambda ws: "fp-1"), \
+                mock.patch.object(agent, "review", side_effect=AssertionError("carried, not re-reviewed")):
+            card = self.advance()
+        self.assertEqual(card["review_head"], NEW_HEAD)
+        self.assertTrue(all(f["raised_before"] for f in card["review"]["findings"]))
+        return self.advance()
+
+    def test_old_head_comment_does_not_count_as_posted_on_new_head(self):
+        card = self.carried_to_new_head()
+        comments = [w for w in self.writes if w[0] == "COMMENT"]
+        self.assertEqual([w[1] for w in comments], [HEAD, NEW_HEAD])  # one COMMENT per head
+        self.assertNotIn("already posted", card["stage_reason"])
+        self.assertEqual((card["stage"], card["stage_reason"]),
+                         ("needs_author", "blocking issues confirmed, posted on the PR, waiting for the author"))
+        _, commit_id, body, inline = comments[1]
+        self.assertEqual((commit_id, inline), (NEW_HEAD, []))  # carried points are not repeated inline
+        self.assertIn(f"Head: `{NEW_HEAD}`", body)  # full current head
+        self.assertIn(f"<!-- reviewinbox:still-open head={NEW_HEAD} since={HEAD} -->", body)  # stable marker
+        self.assertIn(f"No new findings on `{NEW_HEAD}`. These were raised on `{HEAD}` and are still present:",
+                      body)
+        self.assertIn("- Empty batch crashes (`a.py:3`)", body)
+        self.assertTrue(self.pipe.findings_review(self.key, NEW_HEAD))  # recorded against the new head
+
+    def test_findings_already_posted_on_current_head_are_not_posted_again(self):
+        self.carried_to_new_head()
+        card = self.advance()
+        card = self.advance()
+        self.assertEqual([w[1] for w in self.writes if w[0] == "COMMENT"], [HEAD, NEW_HEAD])
+        self.assertEqual(card["stage"], "needs_author")
 
     def test_new_head_gets_a_follow_up_review_of_the_delta_only(self):
         self.reviewed_then_pushed(published=True)
@@ -2182,7 +2220,8 @@ class SlackInboxTest(unittest.TestCase):
     def test_mention_about_a_merged_pr_is_resolved(self):
         self.pipe.poll_slack(self.config["sources"]["slack"])
         self.pipe.poll_slack_inbox(self.config["sources"]["slack_inbox"])
-        status = lambda: {m["author"]: m["status"] for m in self.store.recent_mentions(since=0)}["gina"]
+        def status():
+            return {m["author"]: m["status"] for m in self.store.recent_mentions(since=0)}["gina"]
         self.assertEqual(status(), "pending")  # PR still open: you still owe a reply
         self.pr_state = "MERGED"
         self.pipe._pr_states.clear()

@@ -1,7 +1,11 @@
-"""Paired 1.2.4 candidate transport; installation and runtime acceptance pending.
+"""App-bound review transport for the pinned adapter bundle (c165c88d, 95,252 bytes).
 
 No credentials, environment changes or shared-gh fallback. Future App capabilities
 are outside this boundary; this candidate exposes only review COMMENT and reads.
+
+EXECUTION_REPOSITORIES is the only gate on where a write may go, and it refuses
+before the adapter process starts, so no credential is read for a refused repo.
+The installation set reported by the adapter is recorded, never judged.
 """
 import hashlib
 import json
@@ -9,7 +13,7 @@ from pathlib import Path
 import re
 import subprocess
 
-SHA256 = "4c306c3d94341ff2e8d43ab0212e7cf996d6faf0cff54814c57c22e4c6838813"
+SHA256 = "02420d37ae7466361919ac7ee1520ad59d9cf1ab45cf6b9540524f4f8c4923b1"
 APP_ID = 5687106
 INSTALLATION_ID = 180305629
 SLUG = "reviewinboxoppiexyz"
@@ -17,15 +21,11 @@ ACTOR = SLUG + "[bot]"
 # Installation is an identity boundary, not a grant to publish to every repo.
 EXECUTION_REPOSITORIES = {"good-night-oppie/MontClip": 1441621868,
                           "good-night-oppie/MontClip-Cindy": 1446532339}
-INSTALLATION_REPOSITORIES = {
-    **EXECUTION_REPOSITORIES,
-    "good-night-oppie/montclip-rsi": 1450602468,
-    "good-night-oppie/rsi-playbooks": 1450603260,
-    "good-night-oppie/oppie-github": 1451885379,
-    "good-night-oppie/sglang-review-inbox": 1451900929,
-}
+# One constant, one gate: the same set is used for the execute check and audit.
 REPOS = frozenset(EXECUTION_REPOSITORIES)
-PERMISSIONS = {"contents": "read", "metadata": "read", "issues": "write", "pull_requests": "write"}
+# The only installation permission this transport needs. Everything else in the
+# reported permission map is informational, not an execution decision.
+REQUIRED_PERMISSION = ("pull_requests", "write")
 MARKER = re.compile(r"<!-- reviewinbox:[0-9a-f]{32} -->")
 
 
@@ -104,27 +104,45 @@ class Client:
         return response.get("result")
 
     def identity(self, repo):
+        """Assert stable identity properties; record the changing topology only.
+
+        Comparing the installation set property-by-property treated a topology
+        that legitimately changes as a contract, and stopped the service twice
+        (a new account file, then a wider installation). Only the App, its
+        installation, the account home and this transport's one required write
+        permission are judged now; repository lists are returned for audit.
+        """
         result = self.request(repo, "identity", {})
         if not isinstance(result, dict):
             raise AppError("APP_IDENTITY_MISMATCH")
-        if (result.get("app_id") != APP_ID or result.get("app_slug") != SLUG
-                or result.get("owner") != "good-night-oppie" or result.get("permissions") != PERMISSIONS
-                or not self._exact_repositories(result.get("installationRepositories"), INSTALLATION_REPOSITORIES)
-                or not self._exact_repositories(result.get("repositories"), EXECUTION_REPOSITORIES)):
+        permissions = result.get("installationPermissions")
+        if permissions is None:
+            permissions = result.get("permissions")
+        home = result.get("home") or result.get("app_slug")
+        if (home != SLUG or type(result.get("app_id")) is not int or result["app_id"] != APP_ID
+                or type(result.get("installation_id")) is not int
+                or result["installation_id"] != INSTALLATION_ID
+                or result.get("owner") != "good-night-oppie"
+                or not isinstance(permissions, dict)
+                or permissions.get(REQUIRED_PERMISSION[0]) != REQUIRED_PERMISSION[1]):
             raise AppError("APP_IDENTITY_MISMATCH")
+        return {"app_slug": SLUG, "installation_id": INSTALLATION_ID,
+                "installed_repositories": self._recorded_repositories(result.get("installationRepositories"))}
 
     @staticmethod
-    def _exact_repositories(repositories, expected):
-        """Exact names and integer IDs, including cardinality and uniqueness."""
-        return (isinstance(repositories, list) and len(repositories) == len(expected)
-                and all(isinstance(repo, dict) and isinstance(repo.get("full_name"), str)
-                        and type(repo.get("id")) is int
-                        and expected.get(repo["full_name"]) == repo["id"] for repo in repositories)
-                and len({repo["full_name"] for repo in repositories}) == len(expected))
+    def _recorded_repositories(reported):
+        """Repository names for audit only; their shape and count are not a contract."""
+        names = reported.get("repositories") if isinstance(reported, dict) else reported
+        if not isinstance(names, list):
+            return []
+        return [item.get("full_name") if isinstance(item, dict) else item
+                for item in names if isinstance(item, (dict, str))]
 
     @staticmethod
     def _validate(repo, number, head, marker):
-        if (repo not in REPOS or type(number) is not int or number < 1
+        if repo not in REPOS:
+            raise AppError("APP_SCOPE_REFUSED")
+        if (type(number) is not int or number < 1
                 or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
                 or not isinstance(marker, str) or not MARKER.fullmatch(marker)):
             raise AppError("APP_INVALID_REVIEW_TARGET")

@@ -41,17 +41,17 @@ class ReviewAppBoundaryTest(unittest.TestCase):
                 "execution": "completed"}, "result": result}
 
     def identity(self):
+        # Shape emitted by the pinned c165c88d bundle: installationPermissions and
+        # a name-only installationRepository list, not the old permissions/repositories pair.
         return {"app_id": 5687106, "app_slug": "reviewinboxoppiexyz", "owner": "good-night-oppie",
-                "permissions": {"contents": "read", "metadata": "read", "issues": "write", "pull_requests": "write"},
-                "repositories": [{"full_name": REPO, "id": 1441621868},
-                                 {"full_name": "good-night-oppie/MontClip-Cindy", "id": 1446532339}],
-                "installationRepositories": [
-                    {"full_name": REPO, "id": 1441621868},
-                    {"full_name": "good-night-oppie/MontClip-Cindy", "id": 1446532339},
-                    {"full_name": "good-night-oppie/montclip-rsi", "id": 1450602468},
-                    {"full_name": "good-night-oppie/rsi-playbooks", "id": 1450603260},
-                    {"full_name": "good-night-oppie/oppie-github", "id": 1451885379},
-                    {"full_name": "good-night-oppie/sglang-review-inbox", "id": 1451900929}]}
+                "installation_id": 180305629,
+                "installationPermissions": {"contents": "read", "metadata": "read", "issues": "write",
+                                           "pull_requests": "write"},
+                "installationRepositories": {"complete": True, "repositories": [
+                    REPO, "good-night-oppie/MontClip-Cindy", "good-night-oppie/montclip-rsi",
+                    "good-night-oppie/rsi-playbooks", "good-night-oppie/oppie-github",
+                    "good-night-oppie/sglang-review-inbox"]},
+                "repository": {"full_name": REPO, "id": 1441621868}}
 
     def test_installed_entry_is_resolved_and_hash_pinned(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -89,8 +89,10 @@ class ReviewAppBoundaryTest(unittest.TestCase):
         gh.assert_not_called()
 
     def test_wrong_identity_or_scope_never_submits(self):
-        variants = [dict(self.identity(), app_id=1), dict(self.identity(), repositories=[]),
-                    dict(self.identity(), permissions={"administration": "write"})]
+        variants = [dict(self.identity(), app_id=1), dict(self.identity(), installation_id=1),
+                    dict(self.identity(), app_slug="qqoppiexyz"),
+                    dict(self.identity(), installationPermissions={"administration": "write"}),
+                    dict(self.identity(), installationPermissions={"pull_requests": "read"})]
         for identity in variants:
             with self.subTest(identity=identity), mock.patch.object(self.app.Client, "request", return_value=identity) as req:
                 with self.assertRaises(self.app.AppError):

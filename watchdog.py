@@ -15,12 +15,22 @@ open alert live in watchdog-state.json, and the first run of a new UTC day logs
 one "daily summary" line for the day before. Alerts stay local: log and state
 file only.
 
-Only one run at a time: main() takes watchdog.lock (created with O_CREAT|O_EXCL,
-holding "pid timestamp"); a second run logs "previous run still active" and
-exits without counting anything. A lock whose pid is gone, or older than
-LOCK_STALE_SECONDS, is taken over with a log line. The lock is released on
-every exit path, exceptions included.
+A state file that cannot be saved is logged with the fixed reason code
+state_save_failed and makes main() exit with EXIT_STATE_NOT_SAVED (3) when the
+service itself is fine, so "service recovered" and "record not saved" stay
+apart (1 still means the recovery failed).
+
+Only one run at a time: main() holds an OS lock on watchdog.lock for the whole
+run (msvcrt.locking on Windows, fcntl.flock on POSIX). The OS drops it when the
+process exits, however it exits, so a lock is never taken over by age or pid
+and the file is never deleted. While holding it the run writes "pid start" into
+the file and clears it on a clean exit. A second run logs "previous run still
+active (pid X since T); skipped" and counts nothing; a run that finds a record
+left behind logs "previous run ended without finishing (pid X since T)". A
+stuck run therefore repeats one pid in the skip lines, while runs that never
+finish leave a new pid each time.
 """
+import errno
 import json
 import math
 import os
@@ -32,10 +42,13 @@ import time
 import urllib.request
 from pathlib import Path
 
+from collections import namedtuple
+
 if os.name == "nt":
     import _winapi
     import msvcrt
 else:
+    import fcntl
     import selectors
 
 DATA = Path.home() / ".cache" / "jj-review-inbox"
@@ -46,11 +59,17 @@ APP = "jj-review-inbox"
 URL = "http://127.0.0.1:8775/api/state"
 HUNG_STRIKES = 2
 STATE_NAME = "watchdog-state.json"
-READY_TIMEOUT = 60  # seconds to wait for the dashboard after a recovery
+READY_TIMEOUT = 60  # seconds to wait for the dashboard after a recovery, probes included
 READY_INTERVAL = 5
+PROBE_TIMEOUT = 20  # one dashboard request
+STATE_SAVE_FAILED = "state_save_failed"
+EXIT_STATE_NOT_SAVED = 3
 LOCK_NAME = "watchdog.lock"
-# A run takes at most about 200 s (pm2 120 s + readiness 60 s + one 20 s check).
-LOCK_STALE_SECONDS = 600
+# Windows byte-range locks are mandatory, so lock one byte well past the
+# "pid start" record: other runs can still read who holds the lock.
+LOCK_OFFSET = 4096
+LOCK_RECORD_TRIES = 20  # x LOCK_RECORD_WAIT: how long a skipped run waits for the holder's record
+LOCK_RECORD_WAIT = 0.05
 DRAIN_TIMEOUT = 2
 POST_EXIT_GRACE = 0.1
 TASKKILL_TIMEOUT = 15
@@ -381,7 +400,7 @@ def _recover(label, *args, timeout=120):
     try:
         res = pm2(*args, timeout=timeout)
     except Exception as exc:
-        log(f"{label} failed ({exc.__class__.__name__}: {exc})")
+        log(f"{label} failed ({exc.__class__.__name__})")
         return f"pm2 {exc.__class__.__name__}"
     if res.returncode != 0:
         log(f"{label} exited with code {res.returncode}")
@@ -390,6 +409,10 @@ def _recover(label, *args, timeout=120):
 
 
 _sleep = time.sleep
+_clock = time.monotonic
+
+Recovery = namedtuple("Recovery", "ok state_error")
+Recovery.__doc__ = """ok: the service answers again. state_error: None, or STATE_SAVE_FAILED."""
 
 
 def _today():
@@ -420,13 +443,20 @@ def load_state():
 
 
 def save_state(state):
+    """Atomically write the state file. Returns None, or STATE_SAVE_FAILED (logged)."""
+    tmp = _state_path().with_suffix(".tmp")
     try:
         DATA.mkdir(parents=True, exist_ok=True)
-        tmp = _state_path().with_suffix(".tmp")
         tmp.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
         tmp.replace(_state_path())
-    except OSError:
-        pass
+    except OSError as exc:
+        log(f"state not saved ({STATE_SAVE_FAILED}: {exc.__class__.__name__}); counters of this run may be lost")
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return STATE_SAVE_FAILED
+    return None
 
 
 def roll_day(state):
@@ -441,19 +471,28 @@ def roll_day(state):
 
 
 def ready():
-    """Poll the loopback dashboard until it answers or READY_TIMEOUT passes."""
-    waited = 0
+    """Poll the loopback dashboard until it answers or READY_TIMEOUT passes.
+
+    One monotonic deadline covers probes and pauses alike: no probe may run
+    past it, so a hung dashboard is a failure after READY_TIMEOUT, not later."""
+    deadline = _clock() + READY_TIMEOUT
     while True:
-        if answers():
-            return True
-        if waited + READY_INTERVAL > READY_TIMEOUT:
+        remaining = deadline - _clock()
+        if remaining <= 0:
             return False
-        _sleep(READY_INTERVAL)
-        waited += READY_INTERVAL
+        if answers(timeout=min(PROBE_TIMEOUT, remaining)):
+            return True
+        remaining = deadline - _clock()
+        if remaining <= 0:
+            return False
+        _sleep(min(READY_INTERVAL, remaining))
 
 
 def recover(state, label, *args, timeout=120):
-    """One counted recovery attempt: pm2 command, then the dashboard must answer."""
+    """One counted recovery attempt: pm2 command, then the dashboard must answer.
+
+    Returns Recovery(ok, state_error): whether the service answers again, and
+    STATE_SAVE_FAILED if the attempt could not be recorded."""
     reason = _recover(label, *args, timeout=timeout)
     if reason is None and not ready():
         reason = f"not answering on 127.0.0.1 within {READY_TIMEOUT}s"
@@ -471,8 +510,7 @@ def recover(state, label, *args, timeout=120):
             log(f"ALERT: Review Inbox recovery failing ({label}: {reason}); next try on the next watchdog run")
         else:
             alert.update(action=label, reason=reason, failures=int(alert.get("failures", 0)) + 1)
-    save_state(state)
-    return reason is None
+    return Recovery(reason is None, save_state(state))
 
 
 def clear_alert(state):
@@ -556,9 +594,9 @@ def app_status():
     return None
 
 
-def answers():
+def answers(timeout=PROBE_TIMEOUT):
     try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(URL, timeout=20) as r:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(URL, timeout=timeout) as r:
             return r.status == 200
     except Exception:
         return False
@@ -577,35 +615,6 @@ def strikes(n=None):
         pass
 
 
-def pid_alive(pid):
-    """True if a process with this pid exists (Windows and POSIX)."""
-    if type(pid) is not int or pid <= 0:
-        return False
-    if os.name == "nt":
-        import ctypes
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.OpenProcess.restype = ctypes.c_void_p
-        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not handle:
-            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: exists, not ours
-        try:
-            code = ctypes.c_ulong()
-            if not kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)):
-                return True
-            return code.value == 259  # STILL_ACTIVE
-        finally:
-            kernel32.CloseHandle(ctypes.c_void_p(handle))
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
-
-
 def _lock_path():
     return DATA / LOCK_NAME
 
@@ -614,76 +623,104 @@ def _utc(ts):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
 
 
-def _create_lock():
-    """Atomically create the lock; returns its content, or None if it exists."""
-    content = f"{os.getpid()} {time.time():.3f}"
+def _describe(record):
+    """'pid X since T' from a "pid start" record; '?' for what cannot be read."""
     try:
-        fd = os.open(_lock_path(), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        return None
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(content)
-    return content
+        pid, since = record.split()
+        return f"pid {int(pid)} since {_utc(float(since))}"
+    except (ValueError, OverflowError, OSError):
+        return "pid ? since ?"
 
 
-def _read_lock():
-    """(pid, since) of the current lock; (None, mtime) when unreadable; None when gone."""
-    path = _lock_path()
+def _os_trylock(fd):
+    """Take the OS lock without waiting. True if taken, False if another run has it."""
     try:
-        text = path.read_text(encoding="utf-8")
-        mtime = path.stat().st_mtime
-    except FileNotFoundError:
-        return None
-    except OSError:
-        return (None, time.time())
-    try:
-        pid, since = text.split()
-        return (int(pid), float(since))
-    except ValueError:
-        return (None, mtime)
+        if os.name == "nt":
+            os.lseek(fd, LOCK_OFFSET, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError):
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+            return False
+        raise
+    return True
+
+
+def _os_unlock(fd):
+    if os.name == "nt":
+        os.lseek(fd, LOCK_OFFSET, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _read_record(fd):
+    os.lseek(fd, 0, os.SEEK_SET)
+    return os.read(fd, 256).decode("utf-8", errors="replace").strip()
+
+
+def _holder(fd):
+    """Who holds the lock. The holder writes its record just after locking, so
+    give it a moment rather than logging an empty record."""
+    for _ in range(LOCK_RECORD_TRIES):
+        try:
+            who = _describe(_read_record(fd))
+        except OSError:
+            who = "pid ? since ?"
+        if who != "pid ? since ?":
+            return who
+        _sleep(LOCK_RECORD_WAIT)
+    return who
 
 
 def acquire_lock():
-    """The lock content if this run may proceed, else None (another run is active)."""
+    """An open fd holding the run lock, or None if another run holds it.
+
+    The lock is an OS lock tied to this process: it lasts until release_lock()
+    or until the process exits, crashes or is killed. Nothing here takes over
+    or deletes another run's lock."""
     try:
         DATA.mkdir(parents=True, exist_ok=True)
     except OSError:
         pass
-    for _ in range(2):
-        try:
-            content = _create_lock()
-        except OSError as exc:
-            log(f"cannot create {LOCK_NAME} ({exc.__class__.__name__}); skipped")
-            return None
-        if content is not None:
-            return content
-        held = _read_lock()
-        if held is None:
-            continue  # released between the two calls: try again
-        pid, since = held
-        age = time.time() - since
-        if age <= LOCK_STALE_SECONDS and (pid is None or pid_alive(pid)):
-            who = f"pid {pid}" if pid is not None else "unreadable lock"
-            log(f"previous run still active ({who} since {_utc(since)}); skipped")
-            return None
-        why = f"older than {LOCK_STALE_SECONDS}s" if age > LOCK_STALE_SECONDS else "process gone"
-        log(f"stale lock taken over (pid {pid if pid is not None else '?'} since {_utc(since)}, {why})")
-        try:
-            _lock_path().unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            log(f"cannot remove stale {LOCK_NAME} ({exc.__class__.__name__}); skipped")
-            return None
-    log(f"{LOCK_NAME} contended; skipped")
-    return None
-
-
-def release_lock(content):
-    """Remove the lock only if it is still ours (a takeover may have replaced it)."""
     try:
-        if _lock_path().read_text(encoding="utf-8") == content:
-            _lock_path().unlink()
+        fd = os.open(_lock_path(), os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+    except OSError as exc:
+        log(f"cannot open {LOCK_NAME} ({exc.__class__.__name__}); skipped")
+        return None
+    try:
+        if not _os_trylock(fd):
+            log(f"previous run still active ({_holder(fd)}); skipped")
+            os.close(fd)
+            return None
+        left = _read_record(fd)
+        if left:
+            log(f"previous run ended without finishing ({_describe(left)}); lock released by the system")
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f"{os.getpid()} {time.time():.3f}".encode("ascii"))
+        os.ftruncate(fd, os.lseek(fd, 0, os.SEEK_CUR))
+    except OSError as exc:
+        log(f"cannot use {LOCK_NAME} ({exc.__class__.__name__}); skipped")
+        os.close(fd)  # closing drops our OS lock, if we had it
+        return None
+    return fd
+
+
+def release_lock(fd):
+    """Clear this run's record, then drop the OS lock (closing would drop it anyway)."""
+    try:
+        os.ftruncate(fd, 0)
+    except OSError:
+        pass
+    try:
+        _os_unlock(fd)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
     except OSError:
         pass
 
@@ -698,48 +735,52 @@ def main():
         release_lock(lock)
 
 
+def _exit_code(result):
+    """1: recovery failed. EXIT_STATE_NOT_SAVED: service fine, record not saved. 0: all good."""
+    if not result.ok:
+        return 1
+    return EXIT_STATE_NOT_SAVED if result.state_error else 0
+
+
 def _run():
     state = load_state()
-    if roll_day(state):
-        save_state(state)
+    state_error = save_state(state) if roll_day(state) else None
     try:
         status = app_status()
     except Exception as exc:
         log(f"pm2 not answering ({exc.__class__.__name__}); pm2 resurrect")
-        if not recover(state, "pm2 resurrect", "resurrect"):
-            return 1
-        strikes(0)
-        return 0
+        result = recover(state, "pm2 resurrect", "resurrect")
+        if result.ok:
+            strikes(0)
+        return _exit_code(result)
     if status is None:
         log(f"{APP} missing from pm2; pm2 start")
         cfg = str(Path(__file__).resolve().parent / "ecosystem.config.js")
-        if not recover(state, "pm2 start", "start", cfg, "--only", APP):
-            return 1
-        strikes(0)
-        return 0
+        result = recover(state, "pm2 start", "start", cfg, "--only", APP)
+        if result.ok:
+            strikes(0)
+        return _exit_code(result)
     if status != "online":
         log(f"{APP} is {status}; pm2 restart")
-        if not recover(state, "pm2 restart", "restart", APP):
-            return 1
-        strikes(0)
-        return 0
+        result = recover(state, "pm2 restart", "restart", APP)
+        if result.ok:
+            strikes(0)
+        return _exit_code(result)
     if answers():
         if strikes():
             strikes(0)
         if clear_alert(state):
-            save_state(state)
-        return 0
+            state_error = save_state(state)
+        return _exit_code(Recovery(True, state_error))
     n = strikes() + 1
     if n >= HUNG_STRIKES:
         log(f"dashboard not answering {n} checks in a row; pm2 restart")
-        if not recover(state, "pm2 restart", "restart", APP):
-            strikes(n)
-            return 1
-        strikes(0)
-        return 0
+        result = recover(state, "pm2 restart", "restart", APP)
+        strikes(0 if result.ok else n)
+        return _exit_code(result)
     log(f"dashboard not answering (check {n}/{HUNG_STRIKES})")
     strikes(n)
-    return 0
+    return _exit_code(Recovery(True, state_error))
 
 
 if __name__ == "__main__":

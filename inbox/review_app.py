@@ -29,16 +29,72 @@ REQUIRED_PERMISSION = ("pull_requests", "write")
 MARKER = re.compile(r"<!-- reviewinbox:[0-9a-f]{32} -->")
 
 
-# Only these shapes are copied from a plugin receipt into errors and logs; any other
-# value is replaced, so remote text, stdout and stderr never reach a record.
-PLUGIN_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
-EXECUTION = re.compile(r"[a-z][a-z_]{0,31}")
+# Only values the pinned adapter can emit are copied from a plugin receipt into
+# errors and records; anything else becomes UNRECOGNIZED / unrecognized.
+#
+# Source: the pinned bundle itself (review-request.cjs, sha256 = SHA256 above,
+# c165c88d, 95,252 bytes). Its failure receipt is
+#   {ok: false, errorCode: e instanceof CoreError ? e.code : "INTERNAL_ERROR",
+#    execution: e instanceof CoreError ? e.execution : "not_executed"}
+# plus the two top-level refusals INPUT_TOO_LARGE and REVIEW_REQUEST_REFUSED.
+# PLUGIN_ERROR_CODES is every upper-snake string literal in that bundle (codes
+# passed to CoreError/bad/error and the keyring codes it re-throws), minus
+# REQUEST_CHANGES (a review event, not a code) and the "GITHUB_HTTP_" prefix,
+# which is only accepted as "GITHUB_HTTP_" + a 3-digit HTTP status
+# (CoreError("GITHUB_HTTP_" + response.status)). CoreError's execution is
+# "not_executed" by default, "unknown" where a write may have landed, and
+# receipts use "completed". Re-derive both sets when the pin changes.
+PLUGIN_ERROR_CODES = frozenset("""
+ACCOUNT_EXISTS ACCOUNT_METADATA_MISMATCH ACCOUNT_NOT_CONNECTED ACCOUNT_REQUIRED ALREADY_IN_MERGE_QUEUE
+APP_IDENTITY_MISMATCH ASSISTED_BY_REQUIRED BLOB_SHA_MISMATCH BRANCH_EXISTS CONTENT_BASELINE_MISMATCH
+CONTENT_SHA256_MISMATCH CREDENTIAL_UNAVAILABLE DECRYPT_FAILED DEFAULT_BRANCH_WRITE_REFUSED DELETE_TARGET_MISSING
+DEPENDENCY_REQUIRED DUPLICATE_PATH EXECUTION_REPOSITORY_SCOPE_MISMATCH FILE_TOO_LARGE INPUT_TOO_LARGE
+INSTALLATION_MISMATCH INSTALLATION_NOT_FOUND INSTALLATION_PERMISSION_MISSING INTERNAL_ERROR INVALID_API_RESPONSE
+INVALID_API_ROUTE INVALID_ARGUMENTS INVALID_AUTHORIZATION_NONCE INVALID_CHANGES INVALID_CHANGE_SOURCE
+INVALID_CIPHERTEXT INVALID_COMMIT_RESPONSE INVALID_CONTENT INVALID_EDITS INVALID_EXPECTED_FINGERPRINT
+INVALID_EXPECTED_HEAD INVALID_FILE INVALID_FILE_BASELINE INVALID_FILE_ENCODING INVALID_INSTALLATION_TOKEN
+INVALID_KEYRING_NAMESPACE INVALID_KEY_CONTEXT INVALID_KEY_DATA INVALID_MERGE_PARENT INVALID_MODE INVALID_NONCE
+INVALID_OR_UNSAFE_STORE INVALID_PARENT INVALID_PATH INVALID_PEM_PATH INVALID_PRIVATE_FILE INVALID_PRIVATE_KEY
+INVALID_REF INVALID_REF_RESPONSE INVALID_RESOLVER INVALID_RESULT_SHA256 INVALID_RSA_KEY
+INVALID_SCOPE_CONFIGURATION INVALID_SCOPE_KEY INVALID_STORE INVALID_TREE_RESPONSE KEYRING_AMBIGUOUS KEYRING_BUSY
+KEYRING_KEY_MISSING KEYRING_LOCKED KEYRING_MISSING KEYRING_PROMPT_REQUIRED KEY_CHANGED_DURING_IMPORT
+KEY_IMPORTED_FOR_OTHER_APP KEY_IMPORT_FAILED KEY_UNAVAILABLE LINUX_REQUIRED LOCAL_FILE_DISABLED
+MERGE_PARENT_REQUIRES_EXISTING_BRANCH NETWORK_ERROR NOT_FAST_FORWARD NO_CHANGES OBJECT_WRITE_FAILED
+OWNER_AUTHORIZATION_REPLAYED OWNER_AUTHORIZATION_REQUIRED OWNER_CONFIRMATION_REQUIRED OWNER_REFERENCE_SCOPE
+OWNER_REFERENCE_UNVERIFIED PARENT_REQUIRED PATCH_CONFLICT PATH_CONFLICT PR_NOT_REVIEWABLE QUEUE_HEAD_MISMATCH
+QUEUE_NOT_QUEUED_AFTER_UNKNOWN_WRITE QUEUE_PERMISSION_DENIED QUEUE_REJECTED QUEUE_RESULT_UNCONFIRMED
+REDIRECT_REFUSED RENAME_SOURCE_MISSING RENAME_TARGET_EXISTS REPOSITORY_NOT_ALLOWED REPOSITORY_NOT_INSTALLED
+REPOSITORY_REQUIRED REPOSITORY_RESOLUTION_FAILED REQUEST_TOO_LARGE REVIEW_REQUEST_REFUSED
+RULESET_CHANGE_TOO_LARGE SECURE_STORAGE_UNAVAILABLE STALE_FILE STALE_HEAD STALE_OR_UNQUEUEABLE_HEAD
+STORE_WRITE_FAILED TOKEN_PERMISSION_MISMATCH TREE_TRUNCATED UNKNOWN_ACCOUNT UNKNOWN_OPERATION
+UNSAFE_NONCE_STORE UNSAFE_STORE UNSAFE_STORE_ACL UNSUPPORTED_PLATFORM WINDOWS_REQUIRED WRITE_OUTCOME_UNKNOWN
+""".split())
+GITHUB_HTTP_CODE = re.compile(r"GITHUB_HTTP_[1-5][0-9]{2}")
+EXECUTION_VALUES = frozenset({"completed", "not_executed", "unknown"})
+# This transport's own codes and the adapter operations it calls (the steps).
+APP_ERROR_CODES = frozenset("""
+APP_ADAPTER_PIN_MISMATCH APP_ADAPTER_UNAVAILABLE APP_DRAFT_EXPLICIT_REQUEST_REQUIRED APP_DRAFT_SOURCE_INVALID
+APP_IDENTITY_MISMATCH APP_INPUT_TOO_LARGE APP_INVALID_RESPONSE APP_INVALID_REVIEW_TARGET APP_NODE_UNAVAILABLE
+APP_READBACK_HEAD_MOVED APP_READBACK_LIMIT APP_RECEIPT_MISMATCH APP_REQUEST_FAILED APP_REVIEW_READBACK_INVALID
+APP_REVIEW_RECEIPT_INVALID APP_REVIEW_RECEIPT_MISMATCH APP_REVIEW_UNRESOLVED APP_RUNTIME_PATH_UNCONFIGURED
+APP_SCOPE_REFUSED APP_STALE_OR_UNREVIEWABLE_HEAD APP_TRANSPORT_UNCERTAIN COMMENT_ONLY
+""".split())
+OPERATIONS = frozenset({"identity", "get_pull", "list_reviews", "submit_review"})
 
 
-def _whitelisted(value, pattern, fallback):
+def known_plugin_code(value):
+    """A plugin errorCode the pinned bundle can emit, else UNRECOGNIZED (None stays None)."""
     if value is None:
         return None
-    return value if isinstance(value, str) and pattern.fullmatch(value) else fallback
+    if isinstance(value, str) and (value in PLUGIN_ERROR_CODES or GITHUB_HTTP_CODE.fullmatch(value)):
+        return value
+    return "UNRECOGNIZED"
+
+
+def known_execution(value):
+    if value is None:
+        return None
+    return value if isinstance(value, str) and value in EXECUTION_VALUES else "unrecognized"
 
 
 class AppError(RuntimeError):
@@ -54,8 +110,8 @@ class AppError(RuntimeError):
         self.code = code
         self.unknown = unknown
         self.step = step
-        self.plugin_code = _whitelisted(plugin_code, PLUGIN_CODE, "UNRECOGNIZED")
-        self.execution = _whitelisted(execution, EXECUTION, "unrecognized")
+        self.plugin_code = known_plugin_code(plugin_code)
+        self.execution = known_execution(execution)
         self.cause = cause
 
     def details(self):
@@ -112,7 +168,7 @@ class Client:
             raise
 
     def _request(self, repo, operation, args):
-        if repo not in REPOS or operation not in {"identity", "get_pull", "list_reviews", "submit_review"}:
+        if repo not in REPOS or operation not in OPERATIONS:
             raise AppError("APP_SCOPE_REFUSED")
         write = operation == "submit_review"
         if write and args.get("event") != "COMMENT":

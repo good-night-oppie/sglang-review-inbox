@@ -746,6 +746,9 @@ class Pipeline:
                   "my_review": mine[0].get("state") if mine else ""},
             decision=decision, refreshed_at=time.time())
         card = self.store.get_pr(key)
+        if (card["review"] or {}).get("unseen") and card["review_head"] == head:
+            self.review_seen(key)  # its own head is still current: it is used, and stays charged
+            card = self.store.get_pr(key)
 
         if snap["state"] != "OPEN":
             merged_by = (snap.get("mergedBy") or {}).get("login", "")
@@ -783,11 +786,12 @@ class Pipeline:
         if (card["review_head"] != head or not card["review"]) and self.carry_over(card, snap):
             card = self.store.get_pr(key)  # only main merged in: the review still stands
         if card["review_head"] != head or not card["review"]:
+            self.refund_unused_review(card)
             wait = self.agent_gate(card)  # the window and the token cap first: they say when it runs
             if wait:
                 self.store.set_stage(key, "queued", wait)
                 return
-            used = self.store.count_events("review", time.time() - 86400)
+            used = self.store.count_charged_reviews(time.time() - 86400)
             if used >= self.config["agent"]["daily_review_limit"]:
                 self.store.set_stage(key, "queued", f"daily agent-review budget used ({used}/24h), queued")
                 return
@@ -1726,6 +1730,29 @@ class Pipeline:
         findings = [dict(f, raised_before=bool(f.get("raised_before") or published)) for f in review["findings"]]
         return dict(review, findings=findings, head=head, **extra)
 
+    def review_seen(self, key):
+        """The latest review was used on its own head (a poll acted on it, or a
+        publish was tried): from now on it always counts against the budget."""
+        review = self.store.get_pr(key)["review"] or {}
+        if review.get("unseen"):
+            self.store.update_pr(key, review={k: v for k, v in review.items() if k != "unseen"})
+
+    def refund_unused_review(self, card):
+        """A review that finished after the author had already pushed again was
+        never used: no poll acted on it on its head and nothing was published
+        for that head (a publish that failed or awaits a retry counts as used).
+        Its result is never published now (publishing is bound to the current
+        head), so it does not count against agent.daily_review_limit."""
+        key, review, old = card["key"], card["review"] or {}, card["review_head"]
+        if not review.get("unseen") or not old or old == card["head_sha"]:
+            return
+        self.store.update_pr(key, review={k: v for k, v in review.items() if k != "unseen"})
+        if any(a["head"] == old and a["event"].startswith("review:") for a in self.store.actions(key)):
+            return
+        if self.store.uncharge_review(key, old, f"head moved to {card['head_sha']} before the review was used"):
+            self.store.add_event(key, "decision", f"review of {old[:8]} not charged against the daily review "
+                                 f"budget: the PR moved to {card['head_sha'][:8]} before it was used or published")
+
     def delta_base(self, card):
         """The reviewed head a follow-up review starts from; None means a full review."""
         review = card["review"] or {}
@@ -1779,7 +1806,8 @@ class Pipeline:
             verdict = agent.effective_verdict(result, kept)
         finally:
             workspace.cleanup()
-        review = dict(result, findings=kept, dropped=dropped, verdict=verdict,
+        # unseen: no poll has acted on it yet (see refund_unused_review).
+        review = dict(result, findings=kept, dropped=dropped, verdict=verdict, unseen=True,
                       agent_verdict=result["verdict"], head=head, at=time.time(),
                       skill_commit=skill_commit, runs=[review_info, verify_info],
                       diff_fp=getattr(workspace, "fingerprint", ""), delta_since=since or "")
@@ -1797,7 +1825,7 @@ class Pipeline:
                              (f"agent follow-up review since {since[:8]} done: " if since else "agent review done: ")
                              + f"{verdict}, {len(kept)} finding(s) kept, {len(dropped)} rejected by the verifier"
                              + (f", skill {skill_commit[:8]}" if skill_commit and not since else ""),
-                             {"seconds": review_info.get("seconds")})
+                             {"seconds": review_info.get("seconds"), "head": head})
 
     def job_ci_triage(self, key, snap, failures):
         """Rules first, free; the agent reads only what they leave, and only when
@@ -1948,6 +1976,8 @@ class Pipeline:
     def publish_app_comment(self, card, head, event, body, comments=(), *, human_confirmed=False, draft_request=None):
         """Single existing publisher, with crash-safe marker and read-only recovery."""
         key = card["key"]
+        if head == self.store.get_pr(key)["review_head"]:
+            self.review_seen(key)  # a publish was tried: the review stays charged even if it fails
         action = next((a for a in self.store.actions(key) if a["event"] == event and a["head"] == head), None)
         if action:
             if action["phase"] == "done":

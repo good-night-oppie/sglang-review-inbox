@@ -118,8 +118,9 @@ class Pipeline:
         self.wake = threading.Event()
         self.stopping = threading.Event()
         self.status = {"started_at": time.time(), "last_tick": 0, "last_error": "", "sources": {}}
+        self._source_pruned_at = 0
         for name, failure in store.last_source_failures().items():  # kept across restarts
-            self.status["sources"][name] = {"at": 0, "last_failure": failure}
+            self.status["sources"][name] = {"at": 0, "last_failure": dict(failure, saved=True)}
         self.refresh_all = True  # re-check every active card once after a restart
         self._slack = []
         self._pr_states = {}  # PR state cache for Slack mentions without a card
@@ -337,6 +338,7 @@ class Pipeline:
 
     # ---- sources ----------------------------------------------------------
     def poll_sources(self):
+        self.prune_source_failures()
         pollers = {"slack": self.poll_slack, "slack_inbox": self.poll_slack_inbox,
                    "github_mentions": self.poll_github_mentions, "github_assigned": self.poll_github_assigned,
                    "github_review_requested": self.poll_review_requested}
@@ -371,28 +373,73 @@ class Pipeline:
             return "nonzero_exit", code if type(code) is int else None
         return "error", None
 
-    @staticmethod
-    def source_failure_where(exc):
-        """Repo and gh subcommand when known; never message text."""
-        details = getattr(exc, "details", None)
-        call = (details.get("where") if isinstance(details, dict) else None) or getattr(exc, "gh_where", None)
-        parts = [getattr(exc, "source_repo", None), call]
-        where = " ".join(p for p in parts if isinstance(p, str) and p)
-        return re.sub(r"[^A-Za-z0-9_./ -]", "", where)[:160]
+    # Call site of each source poll, used when the failing call did not label itself.
+    SOURCE_CALLS = {"slack": "slack_api", "slack_inbox": "slack_api", "github_mentions": "search_issues",
+                    "github_assigned": "search_issues", "github_review_requested": "search_issues"}
+    LABEL = re.compile(r"[a-z_]{1,32}")
+    ALIAS = re.compile(r"[a-z0-9_-]{1,32}")
+    EXCEPTION_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+    PRUNE_EVERY = 3600
+
+    def repo_alias(self, repo):
+        """The configured local alias for a repo, or None. Never derived from the name."""
+        aliases = (getattr(self, "config", None) or {}).get("source_repo_aliases") or {}
+        alias = aliases.get(repo) if isinstance(aliases, dict) else None
+        return alias if isinstance(alias, str) and self.ALIAS.fullmatch(alias) else None
+
+    def label_source_failure(self, exc, call, repo):
+        """Tag a failing source call with fixed labels; never masks the original error."""
+        try:
+            exc.source_call = call
+            exc.source_alias = self.repo_alias(repo)
+        except Exception:
+            pass
+
+    def source_failure_where(self, name, exc):
+        """Fixed call-site label, with a configured alias when there is one. Never
+        built from argv, repo names, endpoints or message text."""
+        call = getattr(exc, "source_call", None)
+        if not (isinstance(call, str) and self.LABEL.fullmatch(call)):
+            call = self.SOURCE_CALLS.get(name, "poll")
+        alias = getattr(exc, "source_alias", None)
+        return f"{alias}:{call}" if isinstance(alias, str) and self.ALIAS.fullmatch(alias) else call
 
     def record_source_failure(self, name, state, exc):
         """Persist source, error type, location and time (#17). The in-memory note
-        is overwritten by the next success; this row and last_failure are not."""
+        is overwritten by the next success; this row and last_failure are not.
+        A failed save never stops polling; it shows as saved=False on the source
+        and in status.source_failure_store."""
         kind, exit_code = self.source_failure_kind(exc)
-        failure = {"source": name, "ts": time.time(), "kind": kind, "exception": type(exc).__name__,
-                   "exit_code": exit_code, "location": self.source_failure_where(exc)}
+        exception = type(exc).__name__
+        failure = {"source": name, "ts": time.time(), "kind": kind,
+                   "exception": exception if self.EXCEPTION_NAME.fullmatch(exception) else "Exception",
+                   "exit_code": exit_code, "location": self.source_failure_where(name, exc)}
         try:
             self.store.add_source_failure(name, kind, failure["exception"], exit_code, ts=failure["ts"],
                                           location=failure["location"])
-        except Exception:  # the record must never stop the poll loop
-            pass
+            failure["saved"] = True
+            self.status["source_failure_store"] = {"ok": True, "unsaved": 0, "at": failure["ts"]}
+        except Exception as store_exc:  # the record must never stop the poll loop
+            failure["saved"] = False
+            previous = self.status.get("source_failure_store") or {}
+            error = type(store_exc).__name__
+            self.status["source_failure_store"] = {
+                "ok": False, "at": failure["ts"],
+                "exception": error if self.EXCEPTION_NAME.fullmatch(error) else "Exception",
+                "unsaved": (0 if previous.get("ok", True) else previous.get("unsaved", 0)) + 1}
         state["last_failure"] = failure
         return failure
+
+    def prune_source_failures(self):
+        """Apply the retention period on ordinary polls too, at most hourly."""
+        now = time.time()
+        if now - self._source_pruned_at < self.PRUNE_EVERY:
+            return
+        self._source_pruned_at = now
+        try:
+            self.store.prune_source_failures(now)
+        except Exception as exc:
+            self.status["source_failure_prune"] = {"ok": False, "at": now, "exception": type(exc).__name__}
 
     @staticmethod
     def source_failure_note(failure):
@@ -813,7 +860,7 @@ class Pipeline:
                     f"repo:{repo} is:pr is:open {qualifier}:{self.login} updated:>={since}"
                     + ("" if self.config.get("review_own_prs") else f" -author:{self.login}"))
             except Exception as exc:
-                exc.source_repo = repo  # where it failed, for the source failure record
+                self.label_source_failure(exc, "search_issues", repo)
                 raise
             for item in items:
                 card, created = self.store.ensure_pr(repo, item["number"], requester={
@@ -843,7 +890,12 @@ class Pipeline:
         """
         added = 0
         for repo in sorted(self.repos):
-            for item in github.list_open_prs(repo):
+            try:
+                items = github.list_open_prs(repo)
+            except Exception as exc:
+                self.label_source_failure(exc, "list_open_prs", repo)
+                raise
+            for item in items:
                 if item.get("isDraft"):
                     continue
                 key = pr_key(repo, item["number"])

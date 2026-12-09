@@ -1799,6 +1799,51 @@ class WatchdogLockTests(unittest.TestCase):
         self.assertEqual((proc.returncode, out.strip()), (3, "held"), err)
         return proc.pid
 
+    # QQ review 6257900429: our own lock failing is not "another run holds it".
+    def run_main_watching_pm2(self):
+        with (
+            mock.patch.object(watchdog, "app_status", side_effect=RuntimeError("pm2 down")) as m_status,
+            mock.patch.object(watchdog, "pm2", side_effect=AssertionError("no recovery")) as m_pm2,
+            mock.patch.object(watchdog, "answers", return_value=False),
+        ):
+            rc = watchdog.main()
+        return rc, m_status, m_pm2
+
+    def assert_lock_init_failed(self, rc, m_status, m_pm2, exc_name):
+        self.assertEqual(rc, watchdog.EXIT_LOCK_INIT_FAILED)
+        self.assertNotIn(rc, (0, 1, watchdog.EXIT_STATE_NOT_SAVED), "its own exit code")
+        self.assertEqual(watchdog.LOCK_INIT_FAILED, "lock_init_failed")
+        m_status.assert_not_called()
+        m_pm2.assert_not_called()
+        text = self.text()
+        self.assertIn(f"run lock not initialised ({watchdog.LOCK_INIT_FAILED}: {exc_name}); check skipped", text)
+        self.assertNotIn("secret", text)
+        self.assertNotIn(str(watchdog.DATA), text, "no paths in the log")
+        self.assertNotIn("previous run still active", text)
+
+    def test_lock_file_that_cannot_be_opened_fails_the_run(self):
+        missing = Path(self.tmp.name) / "no-such-dir" / "watchdog.lock"
+        with mock.patch.object(watchdog, "_lock_path", return_value=missing):
+            rc, m_status, m_pm2 = self.run_main_watching_pm2()
+        self.assert_lock_init_failed(rc, m_status, m_pm2, "FileNotFoundError")
+
+    def test_lock_record_that_cannot_be_written_fails_the_run(self):
+        with mock.patch.object(watchdog.os, "write", side_effect=OSError(r"write failed C:\secret")):
+            rc, m_status, m_pm2 = self.run_main_watching_pm2()
+        self.assert_lock_init_failed(rc, m_status, m_pm2, "OSError")
+        again = watchdog.acquire_lock()
+        self.assertIsNotNone(again, "a failed initialisation must not keep the lock")
+        watchdog.release_lock(again)
+
+    def test_contended_lock_still_exits_zero(self):
+        self.hold()
+        rc, m_status, m_pm2 = self.run_main_watching_pm2()
+        self.assertEqual(rc, 0)
+        m_status.assert_not_called()
+        m_pm2.assert_not_called()
+        self.assertIn("previous run still active", self.text())
+        self.assertNotIn(watchdog.LOCK_INIT_FAILED, self.text())
+
     def test_unreadable_leftover_record_does_not_block(self):
         self.lock.write_text("garbage", encoding="utf-8")
         _, m_pm2 = self.run_failing_recovery()
@@ -1903,14 +1948,28 @@ class WatchdogLockProcessTests(unittest.TestCase):
             stderr=subprocess.PIPE,
             text=True,
         )
-
-        def cleanup():
-            if proc.poll() is None:
-                proc.kill()
-            proc.communicate(timeout=10)
-
-        self.addCleanup(cleanup)
+        self.addCleanup(self.reap, proc)
         return proc
+
+    @staticmethod
+    def close_stdin(proc):
+        """The one place a child's stdin is closed (closing it lets a holder release)."""
+        if proc.stdin is not None and not proc.stdin.closed:
+            proc.stdin.close()
+
+    def reap(self, proc):
+        """The one place a child is cleaned up, whether the test passed or failed.
+
+        No communicate(): it flushes stdin, which raises once stdin is closed (POSIX)."""
+        self.close_stdin(proc)
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.wait(timeout=10)
+        finally:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None and not pipe.closed:
+                    pipe.close()
 
     def hold(self, since):
         holder = self.spawn("hold", since, stdin=subprocess.PIPE)
@@ -1939,7 +1998,7 @@ class WatchdogLockProcessTests(unittest.TestCase):
         self.assertEqual(self.recoveries(), [], "no recovery while another run holds the lock")
         self.assertIn(f"previous run still active (pid {holder.pid} since {_utc(since)}); skipped", self.text())
         self.assertIsNone(holder.poll(), "the holder keeps running")
-        holder.stdin.close()
+        self.close_stdin(holder)  # let the holder release and exit; reap() still collects it
         self.assertEqual(holder.wait(timeout=30), 0)
         self.assertEqual((self.data / "watchdog.lock").read_text(encoding="utf-8"), "")
 

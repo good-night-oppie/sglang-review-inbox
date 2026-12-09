@@ -2984,27 +2984,108 @@ class SourceFailureRecordTest(unittest.TestCase):
         self.assertEqual(len(self.store.source_failures("github_assigned")), 2)
         self.assertEqual(restarted.status["sources"]["github_assigned"]["last_failure"]["kind"], "nonzero_exit")
 
-    def test_where_names_repo_and_gh_subcommand_only(self):
+    SYNTH_REPO = "synth-owner-q7/private-repo-q7"
+    SYNTH_MARK = "SYNTH-STDERR-MARK-5e2b"
+
+    def synth_failures(self, aliases=None):
+        self.config["repos"] = [self.SYNTH_REPO]
+        self.config["source_repo_aliases"] = aliases or {}
+        self.pipe = Pipeline(self.config, self.store)
         self.poll(self.gh_timeout)
-        self.poll(self.gh_exit(1))
+        self.poll(self.gh_exit(1, stderr=f"HTTP 404: repos/{self.SYNTH_REPO}/pulls/123 {self.SYNTH_MARK}"))
+
+    def everything_visible(self):
+        import server
+        sent = {}
+        h = server.Handler.__new__(server.Handler)
+        h.path = "/api/state"
+        h.headers = {"Host": "127.0.0.1"}
+        h.server = SimpleNamespace(app={"store": self.store, "pipeline": self.pipe}, tailnet=None)
+        h._send = lambda status, payload, *a: sent.update(payload=payload)
+        h.do_GET()
+        rows = [list(row) for row in self.store.conn.execute("SELECT * FROM source_failures")]
+        return {"status": self.pipe.status, "state": sent["payload"]["status"],
+                "summary": self.store.source_failure_summary(), "rows": rows}
+
+    def test_location_is_a_fixed_call_site_label_not_argv(self):
+        self.synth_failures()
         rows = self.store.source_failures("github_assigned")
-        self.assertEqual([r["location"] for r in rows],
-                         ["good-night-oppie/MontClip api search/issues"] * 2)
-        self.assertNotIn("secret", json.dumps(rows))
+        self.assertEqual([r["location"] for r in rows], ["search_issues", "search_issues"])
+        by = self.store.source_failure_summary()["by"]
+        self.assertEqual({(b["kind"], b["where"], b["count"]) for b in by},
+                         {("timeout", "search_issues", 1), ("nonzero_exit", "search_issues", 1)})
+        for name, value in self.everything_visible().items():
+            text = json.dumps(value, ensure_ascii=False, default=str)
+            for secret in ("synth-owner-q7", "private-repo-q7", "search/issues", "pulls/123", self.SYNTH_MARK):
+                self.assertNotIn(secret, text, f"{secret} in {name}")
+
+    def test_repo_alias_comes_only_from_config(self):
+        self.synth_failures(aliases={self.SYNTH_REPO: "mc"})
+        self.assertEqual({r["location"] for r in self.store.source_failures()}, {"mc:search_issues"})
+        self.store.conn.execute("DELETE FROM source_failures")
+        self.synth_failures(aliases={self.SYNTH_REPO: "Not/Safe alias"})
+        self.assertEqual({r["location"] for r in self.store.source_failures()}, {"search_issues"})
+
+    def test_uncontrolled_location_is_never_stored(self):
+        self.store.add_source_failure("github_assigned", "timeout", "TimeoutExpired", location=self.SYNTH_REPO)
+        self.assertEqual(self.store.source_failures()[0]["location"], "")
+
+    def test_earlier_location_values_are_cleared_on_open(self):
+        self.store.conn.execute("INSERT INTO source_failures (source, ts, kind, exception, location) VALUES "
+                                "('github_assigned', ?, 'timeout', 'TimeoutExpired', ?), "
+                                "('github_assigned', ?, 'timeout', 'TimeoutExpired', 'search_issues')",
+                                (time.time(), self.SYNTH_REPO + " api search/issues", time.time()))
+        self.store.conn.commit()
+        self.store.conn.close()
+        self.store = Store(self.path)
+        self.assertEqual(sorted(r["location"] for r in self.store.source_failures()), ["", "search_issues"])
+        self.assertEqual(self.store.source_failure_summary()["total"], 2, "rows and counts are kept")
+
+    def test_store_failure_is_visible_and_polling_continues(self):
+        self.config["sources"]["github_mentions"]["enabled"] = True
+        self.pipe = Pipeline(self.config, self.store)
+        self.pipe.status["sources"].setdefault("github_mentions", {})["at"] = 0
+        import sqlite3
+        boom = sqlite3.OperationalError(f"disk I/O error {self.SYNTH_MARK}")
+        with mock.patch.object(self.store, "add_source_failure", side_effect=boom) as add:
+            self.poll(self.gh_exit(1))
+        self.assertEqual(add.call_count, 2, "the next source is still polled after a failed save")
+        for name in ("github_assigned", "github_mentions"):
+            state = self.pipe.status["sources"][name]
+            self.assertFalse(state["ok"])
+            self.assertFalse(state["last_failure"]["saved"])
+        signal = self.pipe.status["source_failure_store"]
+        self.assertEqual((signal["ok"], signal["exception"], signal["unsaved"]), (False, "OperationalError", 2))
+        self.assertNotIn(self.SYNTH_MARK, json.dumps(self.everything_visible(), default=str))
+        self.poll(self.gh_exit(1))
+        self.assertTrue(self.pipe.status["sources"]["github_assigned"]["last_failure"]["saved"])
+        self.assertTrue(self.pipe.status["source_failure_store"]["ok"])
+
+    def test_retention_runs_on_normal_polls_at_most_hourly(self):
+        old = time.time() - 40 * 86400
+        self.store.conn.execute("INSERT INTO source_failures (source, ts, kind, exception) "
+                                "VALUES ('slack', ?, 'error', 'X')", (old,))
+        self.store.conn.commit()
+        ok = json.dumps({"items": []})
+        with mock.patch.object(self.store, "prune_source_failures", wraps=self.store.prune_source_failures) as prune:
+            self.poll(lambda *a, **k: subprocess.CompletedProcess(a[0], 0, ok, ""))
+            self.assertEqual(self.store.source_failures(), [], "a successful poll prunes too")
+            self.poll(lambda *a, **k: subprocess.CompletedProcess(a[0], 0, ok, ""))
+            self.assertEqual(prune.call_count, 1, "at most once an hour")
 
     def test_summary_counts_by_source_kind_and_where(self):
         now = time.time()
         add = self.store.add_source_failure
-        add("github_assigned", "timeout", "TimeoutExpired", ts=now - 10, location="r1 api search/issues")
-        add("github_assigned", "timeout", "TimeoutExpired", ts=now - 20, location="r1 api search/issues")
-        add("github_assigned", "nonzero_exit", "GitHubError", 1, ts=now - 30, location="r1 api search/issues")
+        add("github_assigned", "timeout", "TimeoutExpired", ts=now - 10, location="mc:search_issues")
+        add("github_assigned", "timeout", "TimeoutExpired", ts=now - 20, location="mc:search_issues")
+        add("github_assigned", "nonzero_exit", "GitHubError", 1, ts=now - 30, location="mc:search_issues")
         add("slack", "error", "RuntimeError", ts=now - 40)
         summary = self.store.source_failure_summary(now=now)
         self.assertEqual(summary["total"], 4)
         self.assertEqual(summary["window_seconds"], 86400)
         self.assertEqual(summary["by"], [
-            {"source": "github_assigned", "kind": "timeout", "where": "r1 api search/issues", "count": 2},
-            {"source": "github_assigned", "kind": "nonzero_exit", "where": "r1 api search/issues", "count": 1},
+            {"source": "github_assigned", "kind": "timeout", "where": "mc:search_issues", "count": 2},
+            {"source": "github_assigned", "kind": "nonzero_exit", "where": "mc:search_issues", "count": 1},
             {"source": "slack", "kind": "error", "where": "", "count": 1}])
 
     def test_summary_window_is_the_last_24_hours(self):

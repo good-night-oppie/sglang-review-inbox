@@ -257,6 +257,30 @@ class Store:
                 (kind, since, len(prefix), prefix)).fetchone()
         return row[0]
 
+    # ---- daily agent-review budget ----------------------------------------
+    # A `review` event is one agent review run and counts against
+    # agent.daily_review_limit, unless it was later marked `uncharged`: its head
+    # moved before the result was used or published, so nothing came of it.
+    # Events written before reviews recorded their head have no `head` and are
+    # never refunded: they keep counting as they always did.
+    def count_charged_reviews(self, since):
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*) FROM events WHERE kind='review' AND ts>=? "
+                "AND json_extract(data, '$.uncharged') IS NULL", (since,)).fetchone()
+        return row[0]
+
+    def uncharge_review(self, key, head, reason):
+        """Refund the latest review run of `head` on this PR. Returns whether one was found."""
+        with self.lock:
+            updated = self.conn.execute(
+                "UPDATE events SET data=json_set(data, '$.uncharged', ?) WHERE id=("
+                "SELECT MAX(id) FROM events WHERE pr_key=? AND kind='review' "
+                "AND json_extract(data, '$.head')=?) AND json_extract(data, '$.uncharged') IS NULL",
+                (reason, key, head)).rowcount
+            self.conn.commit()
+        return bool(updated)
+
     # ---- agent token usage ---------------------------------------------
     def add_usage(self, job, tokens, ts=None):
         with self.lock:

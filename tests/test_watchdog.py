@@ -339,6 +339,17 @@ class WatchdogProcessTests(unittest.TestCase):
         self._verified_handles: dict[tuple[int, str], int] = {}
         self.job = _WinTestJob() if os.name == "nt" else None
         _write_child_hook(self.dir, self.job.name if self.job else None)
+        # These tests are about pm2 handling. Never poll the live dashboard after a
+        # mocked recovery, and keep state/log/strikes out of the real data dir.
+        isolated = self.dir / "isolated-data"
+        for patch in (
+            mock.patch.object(watchdog, "ready", return_value=True),
+            mock.patch.object(watchdog, "DATA", isolated),
+            mock.patch.object(watchdog, "LOG", isolated / "watchdog.log"),
+            mock.patch.object(watchdog, "STRIKES", isolated / "watchdog-strikes"),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def _close_verified_handles(self):
         if os.name == "nt":
@@ -1411,6 +1422,118 @@ class WatchdogProcessTests(unittest.TestCase):
             return_value=subprocess.CompletedProcess(["pm2", "jlist"], 0, valid_sample, ""),
         ):
             self.assertIsNone(watchdog.app_status())
+
+
+class WatchdogRecoveryAccountingTests(unittest.TestCase):
+    """#17 acceptance 4: every recovery attempt is counted, verified and summarised."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        data = Path(self.tmp.name)
+        self.log = data / "watchdog.log"
+        self.sleeps = []
+        for patch in (
+            mock.patch.object(watchdog, "DATA", data),
+            mock.patch.object(watchdog, "LOG", self.log),
+            mock.patch.object(watchdog, "STRIKES", data / "watchdog-strikes"),
+            mock.patch.object(watchdog, "_sleep", side_effect=self.sleeps.append, create=True),
+            mock.patch.object(watchdog, "_today", return_value="2026-12-09", create=True),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_main(self, pm2_results, answers, status=RuntimeError("pm2 down")):
+        status_kw = {"side_effect": status} if isinstance(status, Exception) else {"return_value": status}
+        with (
+            mock.patch.object(watchdog, "app_status", **status_kw),
+            mock.patch.object(watchdog, "pm2", side_effect=pm2_results) as m_pm2,
+            mock.patch.object(watchdog, "answers", side_effect=answers) as m_answers,
+        ):
+            rc = watchdog.main()
+        return rc, m_pm2, m_answers
+
+    def ok(self, *args):
+        return subprocess.CompletedProcess(["pm2", *args], 0, None, None)
+
+    def text(self):
+        return self.log.read_text(encoding="utf-8") if self.log.exists() else ""
+
+    def state(self):
+        return watchdog.load_state()
+
+    def test_successful_resurrect_is_verified_logged_and_counted(self):
+        rc, m_pm2, m_answers = self.run_main([self.ok("resurrect")], [False, True])
+        self.assertEqual(rc, 0)
+        self.assertEqual(m_pm2.call_args.args, ("resurrect",))
+        self.assertEqual(m_answers.call_count, 2, "must poll the dashboard until it answers")
+        self.assertIn("recovery pm2 resurrect: ok", self.text())
+        state = self.state()
+        self.assertEqual((state["attempts"], state["ok"], state["failed"]), (1, 1, 0))
+        self.assertIsNone(state["alert"])
+
+    def test_pm2_ok_but_service_silent_is_a_failed_attempt(self):
+        silent = [False] * 100
+        rc, _, m_answers = self.run_main([self.ok("resurrect")], silent)
+        self.assertEqual(rc, 1)
+        self.assertGreaterEqual(m_answers.call_count, 2)
+        self.assertLessEqual(sum(self.sleeps), watchdog.READY_TIMEOUT)
+        self.assertIn("recovery pm2 resurrect: failed (not answering", self.text())
+        state = self.state()
+        self.assertEqual((state["attempts"], state["ok"], state["failed"]), (1, 0, 1))
+
+    def test_alert_once_per_failing_streak_and_cleared_on_recovery(self):
+        for _ in range(3):
+            self.assertEqual(self.run_main([OSError("missing pm2")], [False])[0], 1)
+        self.assertEqual(self.text().count("ALERT"), 1)
+        alert = self.state()["alert"]
+        self.assertEqual(alert["action"], "pm2 resurrect")
+        self.assertEqual(alert["failures"], 3)
+        self.assertNotIn("missing pm2", alert["reason"], "the status file keeps the error type, not its text")
+        self.assertEqual(self.run_main([self.ok("resurrect")], [True])[0], 0)
+        self.assertIsNone(self.state()["alert"])
+        self.assertIn("alert cleared", self.text())
+        self.assertEqual(self.run_main([OSError("missing pm2")], [False])[0], 1)
+        self.assertEqual(self.text().count("ALERT"), 2, "a new failing streak alerts again")
+
+    def test_healthy_check_clears_an_open_alert(self):
+        self.run_main([OSError("x")], [False])
+        self.assertIsNotNone(self.state()["alert"])
+        rc, m_pm2, _ = self.run_main([], [True], status="online")
+        self.assertEqual(rc, 0)
+        m_pm2.assert_not_called()
+        self.assertIsNone(self.state()["alert"])
+
+    def test_every_recovery_path_is_counted(self):
+        self.run_main([self.ok("start")], [True], status=None)
+        self.run_main([self.ok("restart")], [True], status="errored")
+        watchdog.strikes(watchdog.HUNG_STRIKES - 1)
+        self.run_main([self.ok("restart")], [False, True], status="online")
+        state = self.state()
+        self.assertEqual((state["attempts"], state["ok"], state["failed"]), (3, 3, 0))
+        for label in ("recovery pm2 start: ok", "recovery pm2 restart: ok"):
+            self.assertIn(label, self.text())
+
+    def test_one_summary_line_per_day(self):
+        self.run_main([self.ok("resurrect")], [True])
+        self.run_main([OSError("x")], [False])
+        self.log.unlink()
+        watchdog._today.return_value = "2026-12-10"
+        self.run_main([], [True], status="online")
+        self.run_main([], [True], status="online")
+        lines = [line for line in self.text().splitlines() if "daily summary" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("daily summary 2026-12-09 (UTC): attempts 2 / ok 1 / failed 1", lines[0])
+        state = self.state()
+        self.assertEqual((state["day"], state["attempts"], state["ok"], state["failed"]), ("2026-12-10", 0, 0, 0))
+
+    def test_quiet_healthy_runs_do_not_write(self):
+        self.run_main([], [True], status="online")
+        self.assertFalse(self.log.exists())
+
+    def test_readiness_check_only_talks_to_loopback(self):
+        from urllib.parse import urlparse
+        self.assertEqual(urlparse(watchdog.URL).hostname, "127.0.0.1")
 
 
 if __name__ == "__main__":

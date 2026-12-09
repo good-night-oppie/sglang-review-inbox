@@ -14,6 +14,12 @@ logs one ALERT line; recovery (or a healthy check) clears it. Counters and the
 open alert live in watchdog-state.json, and the first run of a new UTC day logs
 one "daily summary" line for the day before. Alerts stay local: log and state
 file only.
+
+Only one run at a time: main() takes watchdog.lock (created with O_CREAT|O_EXCL,
+holding "pid timestamp"); a second run logs "previous run still active" and
+exits without counting anything. A lock whose pid is gone, or older than
+LOCK_STALE_SECONDS, is taken over with a log line. The lock is released on
+every exit path, exceptions included.
 """
 import json
 import math
@@ -42,6 +48,9 @@ HUNG_STRIKES = 2
 STATE_NAME = "watchdog-state.json"
 READY_TIMEOUT = 60  # seconds to wait for the dashboard after a recovery
 READY_INTERVAL = 5
+LOCK_NAME = "watchdog.lock"
+# A run takes at most about 200 s (pm2 120 s + readiness 60 s + one 20 s check).
+LOCK_STALE_SECONDS = 600
 DRAIN_TIMEOUT = 2
 POST_EXIT_GRACE = 0.1
 TASKKILL_TIMEOUT = 15
@@ -568,7 +577,128 @@ def strikes(n=None):
         pass
 
 
+def pid_alive(pid):
+    """True if a process with this pid exists (Windows and POSIX)."""
+    if type(pid) is not int or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: exists, not ours
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)):
+                return True
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _lock_path():
+    return DATA / LOCK_NAME
+
+
+def _utc(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def _create_lock():
+    """Atomically create the lock; returns its content, or None if it exists."""
+    content = f"{os.getpid()} {time.time():.3f}"
+    try:
+        fd = os.open(_lock_path(), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return None
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(content)
+    return content
+
+
+def _read_lock():
+    """(pid, since) of the current lock; (None, mtime) when unreadable; None when gone."""
+    path = _lock_path()
+    try:
+        text = path.read_text(encoding="utf-8")
+        mtime = path.stat().st_mtime
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return (None, time.time())
+    try:
+        pid, since = text.split()
+        return (int(pid), float(since))
+    except ValueError:
+        return (None, mtime)
+
+
+def acquire_lock():
+    """The lock content if this run may proceed, else None (another run is active)."""
+    try:
+        DATA.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    for _ in range(2):
+        try:
+            content = _create_lock()
+        except OSError as exc:
+            log(f"cannot create {LOCK_NAME} ({exc.__class__.__name__}); skipped")
+            return None
+        if content is not None:
+            return content
+        held = _read_lock()
+        if held is None:
+            continue  # released between the two calls: try again
+        pid, since = held
+        age = time.time() - since
+        if age <= LOCK_STALE_SECONDS and (pid is None or pid_alive(pid)):
+            who = f"pid {pid}" if pid is not None else "unreadable lock"
+            log(f"previous run still active ({who} since {_utc(since)}); skipped")
+            return None
+        why = f"older than {LOCK_STALE_SECONDS}s" if age > LOCK_STALE_SECONDS else "process gone"
+        log(f"stale lock taken over (pid {pid if pid is not None else '?'} since {_utc(since)}, {why})")
+        try:
+            _lock_path().unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log(f"cannot remove stale {LOCK_NAME} ({exc.__class__.__name__}); skipped")
+            return None
+    log(f"{LOCK_NAME} contended; skipped")
+    return None
+
+
+def release_lock(content):
+    """Remove the lock only if it is still ours (a takeover may have replaced it)."""
+    try:
+        if _lock_path().read_text(encoding="utf-8") == content:
+            _lock_path().unlink()
+    except OSError:
+        pass
+
+
 def main():
+    lock = acquire_lock()
+    if lock is None:
+        return 0
+    try:
+        return _run()
+    finally:
+        release_lock(lock)
+
+
+def _run():
     state = load_state()
     if roll_day(state):
         save_state(state)

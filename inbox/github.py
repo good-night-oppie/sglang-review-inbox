@@ -50,7 +50,8 @@ def gh(args, input_text=None, timeout=120, write=False):
             return proc.stdout
         if not TRANSIENT.search(proc.stderr):
             break
-    raise GitHubError(f"gh {' '.join(args[:3])}: {proc.stderr.strip()[:500]}")
+    raise GitHubError(f"gh {' '.join(args[:3])}: {proc.stderr.strip()[:500]}",
+                      details={"kind": "nonzero_exit", "exit_code": proc.returncode})
 
 
 def gh_json(args, **kwargs):

@@ -168,6 +168,9 @@ DEFAULTS = {
         "confidential_keywords": [],
     },
     "refresh_seconds": {"active": 300, "waiting_author": 600},
+    # Consecutive refresh failures on one card: the interval above doubles each
+    # time up to max_seconds; at alert_after failures the card gets one alert.
+    "refresh_backoff": {"max_seconds": 3600, "alert_after": 3},
     "server": {"host": "127.0.0.1", "port": 8765},
 }
 

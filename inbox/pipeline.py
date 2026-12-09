@@ -118,6 +118,8 @@ class Pipeline:
         self.wake = threading.Event()
         self.stopping = threading.Event()
         self.status = {"started_at": time.time(), "last_tick": 0, "last_error": "", "sources": {}}
+        for name, failure in store.last_source_failures().items():  # kept across restarts
+            self.status["sources"][name] = {"at": 0, "last_failure": failure}
         self.refresh_all = True  # re-check every active card once after a restart
         self._slack = []
         self._pr_states = {}  # PR state cache for Slack mentions without a card
@@ -333,6 +335,32 @@ class Pipeline:
                 state.update(ok=True, note=f"{found} new", checked=time.time())
             except Exception as exc:
                 state.update(ok=False, note=str(exc)[:300], checked=time.time())
+                self.record_source_failure(name, state, exc)
+
+    @staticmethod
+    def source_failure_kind(exc):
+        """(kind, exit_code): timeout, nonzero_exit (with its code) or error."""
+        if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
+            return "timeout", None
+        if isinstance(exc, subprocess.CalledProcessError):
+            return "nonzero_exit", exc.returncode
+        details = getattr(exc, "details", None)
+        if isinstance(details, dict) and details.get("kind") == "nonzero_exit":
+            code = details.get("exit_code")
+            return "nonzero_exit", code if type(code) is int else None
+        return "error", None
+
+    def record_source_failure(self, name, state, exc):
+        """Persist source, error type and time (#17). The in-memory note is
+        overwritten by the next success; this row and last_failure are not."""
+        kind, exit_code = self.source_failure_kind(exc)
+        failure = {"source": name, "ts": time.time(), "kind": kind,
+                   "exception": type(exc).__name__, "exit_code": exit_code}
+        try:
+            self.store.add_source_failure(name, kind, failure["exception"], exit_code, ts=failure["ts"])
+        except Exception:  # the record must never stop the poll loop
+            pass
+        state["last_failure"] = failure
 
     def slack_clients(self):
         tokens = slack_tokens(self.config)

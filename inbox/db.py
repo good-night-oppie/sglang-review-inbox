@@ -2,6 +2,7 @@
 action ledger that makes every external write happen at most once per head."""
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -52,6 +53,9 @@ CREATE INDEX IF NOT EXISTS source_failures_source ON source_failures(source, id)
 # Failed source polls are kept this long (#17); one row per failed poll.
 SOURCE_FAILURE_DAYS = 30
 SOURCE_FAILURE_WINDOW = 86400  # the summary on /api/state covers the last 24 h
+# location is a fixed call-site label, optionally prefixed by a configured local
+# alias ("mc:search_issues"). Anything else (repo names, endpoints) is not stored.
+SOURCE_LOCATION = re.compile(r"(?:[a-z0-9_-]{1,32}:)?[a-z_]{1,32}")
 
 JSON_COLUMNS = ("labels", "meta", "triage", "review", "ci", "decision", "requesters")
 
@@ -91,6 +95,11 @@ class Store:
                 self.conn.execute(f"ALTER TABLE mentions ADD COLUMN {name} {ddl}")
         if "location" not in {row[1] for row in self.conn.execute("PRAGMA table_info(source_failures)")}:
             self.conn.execute("ALTER TABLE source_failures ADD COLUMN location TEXT DEFAULT ''")
+        # An earlier build stored repo names and gh endpoints here. Keep the rows and
+        # their counts; blank any location that is not a controlled label.
+        for (location,) in self.conn.execute("SELECT DISTINCT location FROM source_failures").fetchall():
+            if location and not SOURCE_LOCATION.fullmatch(location):
+                self.conn.execute("UPDATE source_failures SET location='' WHERE location=?", (location,))
         self.conn.commit()
         self.path.chmod(0o600)
 
@@ -273,12 +282,22 @@ class Store:
         """kind: timeout | nonzero_exit | error. location: repo and gh subcommand
         when known. No message text, stderr or remote output."""
         now = time.time()
+        location = location if isinstance(location, str) and SOURCE_LOCATION.fullmatch(location) else ""
         with self.lock:
             self.conn.execute("INSERT INTO source_failures (source, ts, kind, exception, exit_code, location) "
                               "VALUES (?, ?, ?, ?, ?, ?)",
-                              (source, ts or now, kind, exception, exit_code, location or ""))
-            self.conn.execute("DELETE FROM source_failures WHERE ts < ?", (now - SOURCE_FAILURE_DAYS * 86400,))
+                              (source, ts or now, kind, exception, exit_code, location))
             self.conn.commit()
+        self.prune_source_failures(now)
+
+    def prune_source_failures(self, now=None):
+        """Drop rows older than SOURCE_FAILURE_DAYS. Returns how many went."""
+        now = time.time() if now is None else now
+        with self.lock:
+            cursor = self.conn.execute("DELETE FROM source_failures WHERE ts < ?",
+                                       (now - SOURCE_FAILURE_DAYS * 86400,))
+            self.conn.commit()
+        return cursor.rowcount
 
     def source_failures(self, source=None, limit=100):
         """Newest first."""

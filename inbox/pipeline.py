@@ -151,8 +151,9 @@ class Pipeline:
             try:
                 self.advance(card)
             except Exception as exc:  # one bad card must not stall the others
-                self.store.add_event(card["key"], "error", f"refresh failed: {str(exc)[:500]}")
-                self.store.update_pr(card["key"], refreshed_at=time.time())
+                self.record_refresh_failure(card["key"], exc)
+            else:
+                self.clear_refresh_failure(card["key"])
         self.announce_recent_merges()
         self.queue_translation()
 
@@ -167,15 +168,83 @@ class Pipeline:
         except SkillSyncError as exc:
             self.status["skill"] = {"ok": False, "note": str(exc)[:300]}
 
-    def refresh_due(self, card):
-        if card["stage"] == "new" or card["decision"].get("refresh"):
-            return True
+    # Failure fields kept in card.decision while refreshes keep failing (#17).
+    REFRESH_FAILURE_FIELDS = ("refresh_failures", "refresh_failing_since", "refresh_error", "refresh_alerted",
+                              "refresh_next_at")
+
+    def backoff_settings(self):
+        settings = self.config.get("refresh_backoff") or {}
+        return int(settings.get("max_seconds", 3600)), int(settings.get("alert_after", 3))
+
+    def refresh_interval(self, card):
+        """Seconds between refreshes of this card. Consecutive refresh failures
+        double the stage's normal interval each time, up to max_seconds."""
         if card["stage"] == "error":  # retried forever: 5 min, doubling, at most hourly
-            interval = min(300 * 2 ** max(card["decision"].get("error_count", 1) - 1, 0), 3600)
-            return time.time() - (card["refreshed_at"] or 0) >= interval
+            return min(300 * 2 ** max(card["decision"].get("error_count", 1) - 1, 0), 3600)
         interval = self.config["refresh_seconds"][
             "waiting_author" if card["stage"] == "needs_author" else "active"]
-        return time.time() - (card["refreshed_at"] or 0) >= interval
+        failures = card["decision"].get("refresh_failures", 0)
+        if failures:
+            cap, _ = self.backoff_settings()
+            return max(interval, min(interval * 2 ** (failures - 1), cap))
+        return interval
+
+    def refresh_due(self, card):
+        # An explicit refresh (a click, a finished job) always runs; a failed
+        # refresh clears that flag, so it cannot turn into a retry every tick.
+        if card["decision"].get("refresh"):
+            return True
+        if card["stage"] == "new" and not card["decision"].get("refresh_failures"):
+            return True
+        return time.time() - (card["refreshed_at"] or 0) >= self.refresh_interval(card)
+
+    @staticmethod
+    def failure_details(exc):
+        """Whitelisted record of a failed refresh: step, codes, exception type.
+        Never the exception text, stdout, stderr or remote messages."""
+        details = getattr(exc, "details", None)
+        data = {k: v for k, v in (details if isinstance(details, dict) else {}).items()
+                if k in ("step", "code", "plugin_code", "execution", "cause") and isinstance(v, str)}
+        data.setdefault("step", "refresh")
+        data["exception"] = type(exc).__name__
+        return data
+
+    def record_refresh_failure(self, key, exc):
+        now = time.time()
+        card = self.store.get_pr(key)
+        if card is None:
+            return
+        decision = dict(card["decision"])
+        failures = decision.get("refresh_failures", 0) + 1
+        data = self.failure_details(exc)
+        decision.update(refresh=False, refresh_failures=failures,
+                        refresh_failing_since=decision.get("refresh_failing_since") or now,
+                        refresh_error={k: data[k] for k in ("step", "code", "plugin_code", "exception") if k in data})
+        retry_in = self.refresh_interval(dict(card, decision=decision))
+        decision["refresh_next_at"] = now + retry_in
+        data.update(failures=failures, retry_in=retry_in)
+        _, alert_after = self.backoff_settings()
+        alert = failures >= alert_after and not decision.get("refresh_alerted")
+        if alert:
+            decision["refresh_alerted"] = now
+        self.store.update_pr(key, decision=decision, refreshed_at=now)
+        self.store.add_event(key, "error", f"refresh failed: {str(exc)[:500]}", data)
+        if alert:
+            where = data["step"] + (f" ({data['code']})" if data.get("code") else "")
+            self.store.add_event(key, "alert", f"refresh failed {failures} times in a row at {where}; "
+                                 f"next try in {retry_in // 60} min", data)
+
+    def clear_refresh_failure(self, key):
+        card = self.store.get_pr(key)
+        if card is None or not card["decision"].get("refresh_failures"):
+            return
+        decision = dict(card["decision"])
+        failures = decision["refresh_failures"]
+        for name in self.REFRESH_FAILURE_FIELDS:
+            decision.pop(name, None)
+        self.store.update_pr(key, decision=decision)
+        self.store.add_event(key, "recovered", f"refresh recovered after {failures} failure(s)",
+                             {"failures": failures})
 
     # ---- Chinese view ------------------------------------------------------
     @staticmethod
@@ -1963,8 +2032,9 @@ class Pipeline:
                 raise github.GitHubWriteUnknown("legacy running review has no marker; investigate before retry")
             try:
                 result = github.reconcile_agent_review(card["repo"], card["number"], head, marker, config=self.config)
-            except github.GitHubError:
-                raise github.GitHubWriteUnknown("App review unresolved; readback required") from None
+            except github.GitHubError as exc:
+                raise github.GitHubWriteUnknown("App review unresolved; readback required",
+                                                details=exc.details) from None
         else:
             marker = f"<!-- reviewinbox:{uuid.uuid4().hex} -->"
             if draft_request is None:

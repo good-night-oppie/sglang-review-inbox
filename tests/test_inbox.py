@@ -3144,27 +3144,49 @@ class SourceFailureRecordTest(unittest.TestCase):
                                 "VALUES ('slack', ?, 'error', 'X')", (time.time() - 40 * 86400,))
         self.store.conn.commit()
 
-    def saved_rows_and_summary(self):
+    def count_deletes(self, fail):
+        """A row trigger on the real connection that counts DELETE executions
+        (one expired row, so one call per DELETE) and optionally makes them fail."""
+        deletes = getattr(self, "_deletes", None) or []
+        self._deletes = deletes
+        self.store.conn.create_function("note_delete", 0, lambda: deletes.append(1))
+        self.store.conn.execute("DROP TRIGGER IF EXISTS count_delete")
+        abort = f"SELECT RAISE(ABORT, '{self.FAIL_TEXT}'); " if fail else ""
+        self.store.conn.execute("CREATE TRIGGER count_delete BEFORE DELETE ON source_failures "
+                                f"BEGIN SELECT note_delete(); {abort}END")
+        self.store.conn.commit()
+        return deletes
+
+    def saved_rows_and_summary(self, source="github_assigned"):
+        """saved flag, stored rows, Store 24h count and /api/state 24h count for one source."""
         visible = self.everything_visible()
         self.assertNotIn(self.FAIL_TEXT, json.dumps(visible, default=str))
-        return (self.pipe.status["sources"]["github_assigned"]["last_failure"]["saved"],
-                len(self.store.source_failures("github_assigned")),
-                visible["state"]["source_failures_24h"]["total"])
+        def counted(summary):
+            return sum(b["count"] for b in summary["by"] if b["source"] == source)
+        return (self.pipe.status["sources"][source]["last_failure"]["saved"],
+                len(self.store.source_failures(source)),
+                counted(self.store.source_failure_summary()),
+                counted(visible["state"]["source_failures_24h"]))
 
     def test_failed_insert_is_unsaved_and_not_counted(self):
+        self.config["sources"]["github_mentions"]["enabled"] = True
+        self.pipe = Pipeline(self.config, self.store)
+        self.pipe.status["sources"].setdefault("github_mentions", {})["at"] = 0
         self.add_expired_row()
         self.fail_on("INSERT")
         self.poll(self.gh_exit(1))
-        self.assertEqual(self.saved_rows_and_summary(), (False, 0, 0))
-        self.assertFalse(self.pipe.status["source_failure_store"]["ok"])
+        for source in ("github_assigned", "github_mentions"):  # polling continued to the next source
+            self.assertEqual(self.saved_rows_and_summary(source), (False, 0, 0, 0), source)
+        store = self.pipe.status["source_failure_store"]
+        self.assertEqual((store["ok"], store["unsaved"]), (False, 2))
         self.assertNotIn("source_failure_prune", self.pipe.status, "retention itself worked")
-        self.assertEqual(len(self.store.source_failures("slack")), 0)
+        self.assertEqual(self.store.source_failures("slack"), [])
 
     def test_failed_cleanup_keeps_the_saved_row_saved_and_counted(self):
         self.add_expired_row()
         self.fail_on("DELETE")
         self.poll(self.gh_exit(1))
-        self.assertEqual(self.saved_rows_and_summary(), (True, 1, 1))
+        self.assertEqual(self.saved_rows_and_summary(), (True, 1, 1, 1))
         self.assertTrue(self.pipe.status["source_failure_store"]["ok"])
         prune = self.pipe.status["source_failure_prune"]
         self.assertEqual(set(prune), {"ok", "at", "exception"})
@@ -3173,25 +3195,27 @@ class SourceFailureRecordTest(unittest.TestCase):
         self.assertEqual(len(self.store.source_failures("slack")), 1, "the expired row waits for the next run")
 
     def test_failed_cleanup_does_not_bypass_the_hourly_throttle(self):
-        self.fail_on("DELETE")
-        with mock.patch.object(self.store, "prune_source_failures", wraps=self.store.prune_source_failures) as prune:
-            self.poll(self.gh_exit(1))
-            self.poll(self.gh_exit(1))
-        self.assertEqual(prune.call_count, 1)
-        self.assertEqual(len(self.store.source_failures("github_assigned")), 2)
+        self.add_expired_row()
+        deletes = self.count_deletes(fail=True)
+        self.poll(self.gh_exit(1))
+        self.poll(self.gh_exit(1))
+        self.assertEqual(len(deletes), 1, "one DELETE in the hour, failures included")
+        self.assertEqual(self.saved_rows_and_summary(), (True, 2, 2, 2))
 
     def test_next_successful_cleanup_clears_the_prune_error(self):
         self.add_expired_row()
-        self.fail_on("DELETE")
+        deletes = self.count_deletes(fail=True)
         self.poll(self.gh_exit(1))
+        self.assertEqual(len(deletes), 1)
         self.assertFalse(self.pipe.status["source_failure_prune"]["ok"])
-        self.store.conn.execute("DROP TRIGGER fail_delete")
-        self.store.conn.commit()
-        self.pipe._source_pruned_at -= self.pipe.PRUNE_EVERY  # an hour later
-        self.poll(self.gh_exit(1))
-        self.assertNotIn("source_failure_prune", self.pipe.status)
-        self.assertEqual(self.store.source_failures("slack"), [])
-        self.assertEqual(self.saved_rows_and_summary(), (True, 2, 2))
+        self.count_deletes(fail=False)  # DELETE works again; still counted
+        later = time.time() + self.pipe.PRUNE_EVERY + 1
+        with mock.patch("time.time", return_value=later):
+            self.poll(self.gh_exit(1))
+            self.assertEqual(len(deletes), 2, "the next DELETE runs only after the hour")
+            self.assertNotIn("source_failure_prune", self.pipe.status)
+            self.assertEqual(self.store.source_failures("slack"), [])
+            self.assertEqual(self.saved_rows_and_summary(), (True, 2, 2, 2))
 
     def test_summary_counts_by_source_kind_and_where(self):
         now = time.time()

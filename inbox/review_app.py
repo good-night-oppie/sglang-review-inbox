@@ -29,12 +29,39 @@ REQUIRED_PERMISSION = ("pull_requests", "write")
 MARKER = re.compile(r"<!-- reviewinbox:[0-9a-f]{32} -->")
 
 
-class AppError(RuntimeError):
-    """unknown=True means a review might exist; never release its ledger claim."""
+# Only these shapes are copied from a plugin receipt into errors and logs; any other
+# value is replaced, so remote text, stdout and stderr never reach a record.
+PLUGIN_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
+EXECUTION = re.compile(r"[a-z][a-z_]{0,31}")
 
-    def __init__(self, code, unknown=False):
+
+def _whitelisted(value, pattern, fallback):
+    if value is None:
+        return None
+    return value if isinstance(value, str) and pattern.fullmatch(value) else fallback
+
+
+class AppError(RuntimeError):
+    """unknown=True means a review might exist; never release its ledger claim.
+
+    str() stays the bare code. details() is the whitelisted record of where it
+    failed: step (the adapter operation), plugin_code / execution (from the
+    plugin receipt, shape-checked) and cause (the code a reconcile collapsed).
+    """
+
+    def __init__(self, code, unknown=False, *, step=None, plugin_code=None, execution=None, cause=None):
         super().__init__(code)
+        self.code = code
         self.unknown = unknown
+        self.step = step
+        self.plugin_code = _whitelisted(plugin_code, PLUGIN_CODE, "UNRECOGNIZED")
+        self.execution = _whitelisted(execution, EXECUTION, "unrecognized")
+        self.cause = cause
+
+    def details(self):
+        fields = {"code": self.code, "step": self.step, "cause": self.cause,
+                  "plugin_code": self.plugin_code, "execution": self.execution}
+        return {k: v for k, v in fields.items() if v is not None}
 
 
 class Client:
@@ -68,6 +95,23 @@ class Client:
 
     def request(self, repo, operation, args):
         """One bounded request; no retry. Only explicit not_executed is retryable."""
+        try:
+            return self._request(repo, operation, args)
+        except AppError as exc:
+            if exc.step is None:
+                exc.step = operation
+            raise
+
+    def _step(self, step, check):
+        """Run a local check that belongs to `step`, so its failure names the step."""
+        try:
+            return check()
+        except AppError as exc:
+            if exc.step is None:
+                exc.step = step
+            raise
+
+    def _request(self, repo, operation, args):
         if repo not in REPOS or operation not in {"identity", "get_pull", "list_reviews", "submit_review"}:
             raise AppError("APP_SCOPE_REFUSED")
         write = operation == "submit_review"
@@ -95,7 +139,8 @@ class Client:
             raise AppError("APP_INVALID_RESPONSE", unknown=write) from None
         if response.get("ok") is not True:
             # Do not include stdout/stderr or arbitrary remote text in logs.
-            raise AppError("APP_REQUEST_FAILED", unknown=write and response.get("execution") != "not_executed")
+            raise AppError("APP_REQUEST_FAILED", unknown=write and response.get("execution") != "not_executed",
+                           plugin_code=response.get("errorCode"), execution=response.get("execution"))
         receipt = response.get("receipt") or {}
         expected = {"account": "reviewinbox", "app_slug": SLUG, "installation_id": INSTALLATION_ID,
                     "repo": repo, "operation": operation, "execution": "completed"}
@@ -112,6 +157,9 @@ class Client:
         installation, the account home and this transport's one required write
         permission are judged now; repository lists are returned for audit.
         """
+        return self._step("identity", lambda: self._identity(repo))
+
+    def _identity(self, repo):
         result = self.request(repo, "identity", {})
         if not isinstance(result, dict):
             raise AppError("APP_IDENTITY_MISMATCH")
@@ -180,20 +228,20 @@ class Client:
         snap = self.request(repo, "get_pull", {"number": number})
         if (not isinstance(snap, dict) or (snap.get("head") or {}).get("sha") != head
                 or snap.get("state") != "open"):
-            raise AppError("APP_STALE_OR_UNREVIEWABLE_HEAD")
+            raise AppError("APP_STALE_OR_UNREVIEWABLE_HEAD", step="get_pull")
         payload = {"number": number, "commit_id": head, "event": "COMMENT",
                    "body": body + "\n\n" + marker, "comments": list(comments)}
         if snap.get("draft"):
             if not draft_request:
-                raise AppError("APP_DRAFT_EXPLICIT_REQUEST_REQUIRED")
+                raise AppError("APP_DRAFT_EXPLICIT_REQUEST_REQUIRED", step="get_pull")
             # The pinned 1.2.4 bundle still rejects draft_request. Draft posting
             # remains fail-closed until plugin PRs #1 and #4 are integrated,
             # the resulting bundle is re-pinned, and identity is re-verified.
             payload["draft_request"] = draft_request
         item = self.request(repo, "submit_review", payload)
         if not self._match(item, head, marker):
-            raise AppError("APP_REVIEW_RECEIPT_MISMATCH", unknown=True)
-        return self._result(repo, number, item, marker)
+            raise AppError("APP_REVIEW_RECEIPT_MISMATCH", unknown=True, step="submit_review")
+        return self._step("submit_review", lambda: self._result(repo, number, item, marker))
 
     def reconcile(self, repo, number, head, marker):
         """Read-only lookup of an unresolved review; absence never permits repost."""
@@ -202,17 +250,20 @@ class Client:
             self.identity(repo)
             snap = self.request(repo, "get_pull", {"number": number})
             if not isinstance(snap, dict) or (snap.get("head") or {}).get("sha") != head or snap.get("state") != "open":
-                raise AppError("APP_READBACK_HEAD_MOVED", unknown=True)
+                raise AppError("APP_READBACK_HEAD_MOVED", unknown=True, step="get_pull")
             found = []
             for page in range(1, 101):
                 items = self.request(repo, "list_reviews", {"number": number, "page": page, "per_page": 100})
                 if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
-                    raise AppError("APP_REVIEW_READBACK_INVALID", unknown=True)
+                    raise AppError("APP_REVIEW_READBACK_INVALID", unknown=True, step="list_reviews")
                 found.extend(item for item in items if self._match(item, head, marker))
                 if len(items) < 100:
                     if len(found) == 1:
-                        return self._result(repo, number, found[0], marker)
-                    raise AppError("APP_REVIEW_UNRESOLVED", unknown=True)
-            raise AppError("APP_READBACK_LIMIT", unknown=True)
-        except AppError:
-            raise AppError("APP_REVIEW_UNRESOLVED", unknown=True) from None
+                        return self._step("list_reviews", lambda: self._result(repo, number, found[0], marker))
+                    raise AppError("APP_REVIEW_UNRESOLVED", unknown=True, step="list_reviews")
+            raise AppError("APP_READBACK_LIMIT", unknown=True, step="list_reviews")
+        except AppError as exc:
+            # The code stays APP_REVIEW_UNRESOLVED; the record keeps where and why.
+            raise AppError("APP_REVIEW_UNRESOLVED", unknown=True, step=exc.step, plugin_code=exc.plugin_code,
+                           execution=exc.execution,
+                           cause=exc.code if exc.code != "APP_REVIEW_UNRESOLVED" else None) from None

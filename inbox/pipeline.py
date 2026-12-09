@@ -14,7 +14,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
-from . import agent, ci, fixer, github
+from . import agent, ci, fixer, github, review_app
 from .config import is_live, slack_tokens
 from .db import ACTIVE_STAGES, pr_key
 from .skill import SkillSync, SkillSyncError
@@ -151,8 +151,9 @@ class Pipeline:
             try:
                 self.advance(card)
             except Exception as exc:  # one bad card must not stall the others
-                self.store.add_event(card["key"], "error", f"refresh failed: {str(exc)[:500]}")
-                self.store.update_pr(card["key"], refreshed_at=time.time())
+                self.record_refresh_failure(card["key"], exc)
+            else:
+                self.clear_refresh_failure(card["key"])
         self.announce_recent_merges()
         self.queue_translation()
 
@@ -167,15 +168,108 @@ class Pipeline:
         except SkillSyncError as exc:
             self.status["skill"] = {"ok": False, "note": str(exc)[:300]}
 
+    # Failure fields kept in card.decision while refreshes keep failing (#17).
+    REFRESH_FAILURE_FIELDS = ("refresh_failures", "refresh_failing_since", "refresh_error", "refresh_alerted",
+                              "refresh_next_at")
+
+    def backoff_settings(self):
+        settings = self.config.get("refresh_backoff") or {}
+        return int(settings.get("max_seconds", 3600)), int(settings.get("alert_after", 3))
+
+    def refresh_interval(self, card):
+        """Seconds between refreshes of this card: one backoff over every
+        consecutive failure the card has. The error stage keeps its own floor and
+        cap (5 min, doubling per job failure, at most hourly) and each refresh
+        failure doubles on top of it; other stages start from their normal
+        interval and double per refresh failure up to refresh_backoff.max_seconds."""
+        decision = card["decision"]
+        failures = decision.get("refresh_failures", 0) or 0
+        if card["stage"] == "error":  # retried forever
+            base, cap = 300, 3600
+            failures += max(decision.get("error_count", 1) or 1, 1)
+        else:
+            base = self.config["refresh_seconds"][
+                "waiting_author" if card["stage"] == "needs_author" else "active"]
+            cap, _ = self.backoff_settings()
+        if not failures:
+            return base
+        return max(base, min(base * 2 ** (failures - 1), cap))
+
     def refresh_due(self, card):
-        if card["stage"] == "new" or card["decision"].get("refresh"):
+        # An explicit refresh (a click, a finished job) always runs; a failed
+        # refresh clears that flag, so it cannot turn into a retry every tick.
+        if card["decision"].get("refresh"):
             return True
-        if card["stage"] == "error":  # retried forever: 5 min, doubling, at most hourly
-            interval = min(300 * 2 ** max(card["decision"].get("error_count", 1) - 1, 0), 3600)
-            return time.time() - (card["refreshed_at"] or 0) >= interval
-        interval = self.config["refresh_seconds"][
-            "waiting_author" if card["stage"] == "needs_author" else "active"]
-        return time.time() - (card["refreshed_at"] or 0) >= interval
+        if card["stage"] == "new" and not card["decision"].get("refresh_failures"):
+            return True
+        return time.time() - (card["refreshed_at"] or 0) >= self.refresh_interval(card)
+
+    # A failure record keeps only enumerated values (#17); anything else is replaced.
+    # step/code/cause are this codebase's own constants; plugin_code/execution are
+    # the values the pinned adapter bundle can emit (see review_app). exception is a
+    # Python class name chosen by local code, so it keeps a name-shape check.
+    FAILURE_STEPS = review_app.OPERATIONS | {"fetch_pr", "refresh"}
+    FAILURE_CODES = review_app.APP_ERROR_CODES | {"GH_NONZERO_EXIT"}
+    FAILURE_FIELDS = {
+        "step": (lambda v: v in Pipeline.FAILURE_STEPS, "unrecognized"),
+        "code": (lambda v: v in Pipeline.FAILURE_CODES, "UNRECOGNIZED"),
+        "cause": (lambda v: v in review_app.APP_ERROR_CODES, "UNRECOGNIZED"),
+        "plugin_code": (lambda v: review_app.known_plugin_code(v) == v, "UNRECOGNIZED"),
+        "execution": (lambda v: v in review_app.EXECUTION_VALUES, "unrecognized"),
+        "exception": (re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}").fullmatch, "Exception")}
+
+    @classmethod
+    def failure_details(cls, exc):
+        """Controlled record of a failed refresh: step, codes, exception type.
+        Never the exception text, stdout, stderr or remote messages."""
+        details = getattr(exc, "details", None)
+        raw = dict(details) if isinstance(details, dict) else {}
+        raw.setdefault("step", getattr(exc, "inbox_step", None) or "refresh")
+        raw["exception"] = type(exc).__name__
+        data = {}
+        for name, (allowed, fallback) in cls.FAILURE_FIELDS.items():
+            value = raw.get(name)
+            if value is not None:
+                data[name] = value if isinstance(value, str) and allowed(value) else fallback
+        return data
+
+    def record_refresh_failure(self, key, exc):
+        now = time.time()
+        card = self.store.get_pr(key)
+        if card is None:
+            return
+        decision = dict(card["decision"])
+        failures = decision.get("refresh_failures", 0) + 1
+        data = self.failure_details(exc)
+        decision.update(refresh=False, refresh_failures=failures,
+                        refresh_failing_since=decision.get("refresh_failing_since") or now,
+                        refresh_error={k: data[k] for k in ("step", "code", "plugin_code", "exception") if k in data})
+        retry_in = self.refresh_interval(dict(card, decision=decision))
+        decision["refresh_next_at"] = now + retry_in
+        data.update(failures=failures, retry_in=retry_in)
+        _, alert_after = self.backoff_settings()
+        alert = failures >= alert_after and not decision.get("refresh_alerted")
+        if alert:
+            decision["refresh_alerted"] = now
+        self.store.update_pr(key, decision=decision, refreshed_at=now)
+        # Fixed template from controlled fields only; str(exc) can carry gh stderr.
+        where = data["step"] + (f" ({data['code']})" if data.get("code") else "")
+        self.store.add_event(key, "error", f"refresh failed at {where}: {data['exception']}", data)
+        if alert:
+            self.store.add_event(key, "alert", f"refresh failed {failures} times in a row at {where}; "
+                                 f"next try in {retry_in // 60} min", data)
+
+    def clear_refresh_failure(self, key):
+        card = self.store.get_pr(key)
+        if card is None or not card["decision"].get("refresh_failures"):
+            return
+        decision = dict(card["decision"])
+        failures = decision["refresh_failures"]
+        for name in self.REFRESH_FAILURE_FIELDS:
+            decision.pop(name, None)
+        self.store.update_pr(key, decision=decision)
+        self.store.add_event(key, "recovered", f"refresh recovered after {failures} failure(s)",
+                             {"failures": failures})
 
     # ---- Chinese view ------------------------------------------------------
     @staticmethod
@@ -729,7 +823,11 @@ class Pipeline:
     # ---- per-PR state machine -------------------------------------------
     def advance(self, card):
         key = card["key"]
-        snap = github.fetch_pr(card["repo"], card["number"])
+        try:
+            snap = github.fetch_pr(card["repo"], card["number"])
+        except Exception as exc:
+            exc.inbox_step = "fetch_pr"  # where a refresh failed, for the failure record
+            raise
         head = snap["headRefOid"]
         mine = [r for r in snap.get("latestReviews") or [] if (r.get("author") or {}).get("login") == self.login]
         if card["head_sha"] and card["head_sha"] != head:
@@ -1963,8 +2061,9 @@ class Pipeline:
                 raise github.GitHubWriteUnknown("legacy running review has no marker; investigate before retry")
             try:
                 result = github.reconcile_agent_review(card["repo"], card["number"], head, marker, config=self.config)
-            except github.GitHubError:
-                raise github.GitHubWriteUnknown("App review unresolved; readback required") from None
+            except github.GitHubError as exc:
+                raise github.GitHubWriteUnknown("App review unresolved; readback required",
+                                                details=exc.details) from None
         else:
             marker = f"<!-- reviewinbox:{uuid.uuid4().hex} -->"
             if draft_request is None:

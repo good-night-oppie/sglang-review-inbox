@@ -271,7 +271,7 @@ const I18N = {
     emptyMerge: ["Nothing to merge yet", "Approved PRs show up here once CI passes."],
     emptyReady: ["Nothing needs you", "The agent is handling everything else."], empty: ["Empty", ""],
     emptyMerged: ["Nothing merged yet", ""], mergedLabel: "Merged", otherClosed: "Closed without merging or dismissed · {n}",
-    merge: "Merge", approve: "Approve", blocking: "{n} blocking", stale: "review is stale", added: "added",
+    merge: "Merge", approve: "Approve", blocking: "{n} blocking", stale: "review is stale", publish_failed: "publish failing ×{n}", refresh_failed: "refresh failing ×{n}", added: "added",
     justNow: "just now", mAgo: "{n}m ago", hAgo: "{n}h ago", dAgo: "{n}d ago",
     slackOff: ["Slack is not connected", "Use Connect Slack in the top bar."],
     groupMentions: "Mentions you have not answered", groupDms: "DMs where they spoke last",
@@ -357,7 +357,7 @@ const I18N = {
     emptyMerge: ["暂时没有可合并的 PR", "approve 过且 CI 通过的 PR 会出现在这里。"],
     emptyReady: ["没有需要你处理的", "其余都由 agent 处理。"], empty: ["空", ""],
     emptyMerged: ["还没有合并的 PR", ""], mergedLabel: "已合并", otherClosed: "关闭未合并或已忽略 · {n}",
-    merge: "合并", approve: "Approve", blocking: "{n} 个阻塞", stale: "review 已过期", added: "手动添加",
+    merge: "合并", approve: "Approve", blocking: "{n} 个阻塞", stale: "review 已过期", publish_failed: "发布失败 ×{n}", refresh_failed: "刷新失败 ×{n}", added: "手动添加",
     justNow: "刚刚", mAgo: "{n} 分钟前", hAgo: "{n} 小时前", dAgo: "{n} 天前",
     slackOff: ["Slack 未连接", "点顶栏的「连接 Slack」。"],
     groupMentions: "还没回的 @", groupDms: "对方最后发言的私信",
@@ -615,6 +615,14 @@ function el(tag, attrs = {}, ...children) {
   return node;
 }
 const chip = (text, cls = "") => el("span", {class: "chip " + cls}, text);
+// #17: a card whose refresh keeps failing is not "waiting"; say so, with the step and code.
+function failureChip(f) {
+  if (!f) return null;
+  const where = [f.step, f.code, f.plugin_code].filter(Boolean).join(" · ");
+  const next = f.next_retry_at ? " · next " + new Date(f.next_retry_at * 1000).toLocaleTimeString() : "";
+  return el("span", {class: "chip " + (f.alert ? "bad" : "warn"), title: where + next},
+    t(f.publish ? "publish_failed" : "refresh_failed", {n: f.failures}));
+}
 const link = (href, text) => el("a", {href, target: "_blank", rel: "noopener"}, text);
 function ago(ts) {
   const s = Math.max(0, Date.now() / 1000 - ts);
@@ -786,6 +794,7 @@ function cardRow(c) {
         c.ai_signals.length ? chip("AI: " + c.ai_signals.join(", "), "outline") : null,
         requesterText(c) && el("span", {}, requesterText(c)),
         c.review_stale ? chip(t("stale"), "bad") : null,
+        failureChip(c.refresh_failure),
         el("span", {}, ago(c.updated_at))),
       el("div", {class: "why"}, el("b", {style: `color:${c.merged_by_agent && isMerged(c) ? "var(--agent)" : "var(--rust)"};font-weight:600`}, cardLabel(c)),
         c.stage_reason && !isMerged(c) ? " · " + tr(c.stage_reason) : ""),

@@ -280,7 +280,9 @@ class Store:
     # ---- source poll failures (#17) -------------------------------------
     def add_source_failure(self, source, kind, exception, exit_code=None, ts=None, location=""):
         """kind: timeout | nonzero_exit | error. location: repo and gh subcommand
-        when known. No message text, stderr or remote output."""
+        when known. No message text, stderr or remote output. Insert and commit
+        only: retention runs from Pipeline.prune_source_failures (hourly), so a
+        failed cleanup never makes a stored row look unsaved."""
         now = time.time()
         location = location if isinstance(location, str) and SOURCE_LOCATION.fullmatch(location) else ""
         with self.lock:
@@ -288,7 +290,6 @@ class Store:
                               "VALUES (?, ?, ?, ?, ?, ?)",
                               (source, ts or now, kind, exception, exit_code, location))
             self.conn.commit()
-        self.prune_source_failures(now)
 
     def prune_source_failures(self, now=None):
         """Drop rows older than SOURCE_FAILURE_DAYS. Returns how many went."""

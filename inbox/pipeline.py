@@ -436,15 +436,22 @@ class Pipeline:
         return failure
 
     def prune_source_failures(self):
-        """Apply the retention period on ordinary polls too, at most hourly."""
+        """The only retention path: ordinary polls, at most hourly, even when it
+        fails. Its result is kept apart from save results: a failure shows as
+        status.source_failure_prune (class name and time only) until the next
+        run succeeds."""
         now = time.time()
         if now - self._source_pruned_at < self.PRUNE_EVERY:
             return
         self._source_pruned_at = now
         try:
             self.store.prune_source_failures(now)
-        except Exception as exc:
-            self.status["source_failure_prune"] = {"ok": False, "at": now, "exception": type(exc).__name__}
+        except Exception as exc:  # retention must never stop the poll loop
+            error = type(exc).__name__
+            self.status["source_failure_prune"] = {
+                "ok": False, "at": now, "exception": error if self.EXCEPTION_NAME.fullmatch(error) else "Exception"}
+        else:
+            self.status.pop("source_failure_prune", None)
 
     @staticmethod
     def source_failure_note(failure):

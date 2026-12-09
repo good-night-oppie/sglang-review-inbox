@@ -140,8 +140,7 @@ class Handler(BaseHTTPRequestHandler):
                 "mode": pipeline.config["mode"],
                 "runner": pipeline.config["agent"]["runner"],
                 "login": pipeline.config["github_login"],
-                # read-only: failed source polls in the last 24 h, from sqlite (#17)
-                "status": dict(pipeline.status, source_failures_24h=store.source_failure_summary()),
+                "status": pipeline.status,
                 "inflight": dict(pipeline.inflight),
                 "agent": pipeline.agent_status(),  # windows, today's tokens, the budget
                 "slack_workspaces": [getattr(c, "team", "") or "?" for c in pipeline._slack],

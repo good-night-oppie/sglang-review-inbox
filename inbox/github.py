@@ -40,34 +40,19 @@ class MergeDisabled(PermissionError):
 TRANSIENT = re.compile(r"EOF|timeout|timed out|connection reset|50[234]|TLS handshake", re.I)
 
 
-def gh_where(args):
-    """Which gh call failed, for records: subcommand, or "api <endpoint path>".
-    Built from our own arguments only, never from output."""
-    args = [str(a) for a in args]
-    if args and args[0] == "api":
-        endpoint = next((a for a in args[1:] if "/" in a and not a.startswith("-") and "=" not in a), "")
-        words = ["api", endpoint.split("?")[0]]
-    else:
-        words = [a for a in args[:2] if not a.startswith("-")]
-    return re.sub(r"[^A-Za-z0-9_./ -]", "", " ".join(w for w in words if w))[:80]
-
-
 def gh(args, input_text=None, timeout=120, write=False):
     # Retry transient network errors once, but only for reads: a write that
     # failed mid-flight may still have landed, and the ledger handles that.
     for attempt in range(1 if write else 2):
-        try:
-            proc = subprocess.run(["gh", *args], input=input_text, capture_output=True,
-                                  text=True, encoding="utf-8", errors="replace", timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            exc.gh_where = gh_where(args)  # no retry on timeout (unchanged), only labelled
-            raise
+        proc = subprocess.run(["gh", *args], input=input_text, capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=timeout)
         if proc.returncode == 0:
             return proc.stdout
         if not TRANSIENT.search(proc.stderr):
             break
+    # The message keeps stderr for interactive callers; records use details only.
     raise GitHubError(f"gh {' '.join(args[:3])}: {proc.stderr.strip()[:500]}",
-                      details={"kind": "nonzero_exit", "exit_code": proc.returncode, "where": gh_where(args)})
+                      details={"code": "GH_NONZERO_EXIT"})
 
 
 def gh_json(args, **kwargs):

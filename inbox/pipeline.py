@@ -118,8 +118,6 @@ class Pipeline:
         self.wake = threading.Event()
         self.stopping = threading.Event()
         self.status = {"started_at": time.time(), "last_tick": 0, "last_error": "", "sources": {}}
-        for name, failure in store.last_source_failures().items():  # kept across restarts
-            self.status["sources"][name] = {"at": 0, "last_failure": failure}
         self.refresh_all = True  # re-check every active card once after a restart
         self._slack = []
         self._pr_states = {}  # PR state cache for Slack mentions without a card
@@ -179,17 +177,23 @@ class Pipeline:
         return int(settings.get("max_seconds", 3600)), int(settings.get("alert_after", 3))
 
     def refresh_interval(self, card):
-        """Seconds between refreshes of this card. Consecutive refresh failures
-        double the stage's normal interval each time, up to max_seconds."""
-        if card["stage"] == "error":  # retried forever: 5 min, doubling, at most hourly
-            return min(300 * 2 ** max(card["decision"].get("error_count", 1) - 1, 0), 3600)
-        interval = self.config["refresh_seconds"][
-            "waiting_author" if card["stage"] == "needs_author" else "active"]
-        failures = card["decision"].get("refresh_failures", 0)
-        if failures:
+        """Seconds between refreshes of this card: one backoff over every
+        consecutive failure the card has. The error stage keeps its own floor and
+        cap (5 min, doubling per job failure, at most hourly) and each refresh
+        failure doubles on top of it; other stages start from their normal
+        interval and double per refresh failure up to refresh_backoff.max_seconds."""
+        decision = card["decision"]
+        failures = decision.get("refresh_failures", 0) or 0
+        if card["stage"] == "error":  # retried forever
+            base, cap = 300, 3600
+            failures += max(decision.get("error_count", 1) or 1, 1)
+        else:
+            base = self.config["refresh_seconds"][
+                "waiting_author" if card["stage"] == "needs_author" else "active"]
             cap, _ = self.backoff_settings()
-            return max(interval, min(interval * 2 ** (failures - 1), cap))
-        return interval
+        if not failures:
+            return base
+        return max(base, min(base * 2 ** (failures - 1), cap))
 
     def refresh_due(self, card):
         # An explicit refresh (a click, a finished job) always runs; a failed
@@ -200,15 +204,28 @@ class Pipeline:
             return True
         return time.time() - (card["refreshed_at"] or 0) >= self.refresh_interval(card)
 
-    @staticmethod
-    def failure_details(exc):
-        """Whitelisted record of a failed refresh: step, codes, exception type.
+    # Every value a failure record keeps must match one of these controlled shapes;
+    # anything else is replaced, so no remote or stderr text can be stored (#17).
+    FAILURE_FIELDS = {"step": (re.compile(r"[a-z][a-z_]{0,31}"), "unrecognized"),
+                      "code": (re.compile(r"[A-Z][A-Z0-9_]{0,63}"), "UNRECOGNIZED"),
+                      "cause": (re.compile(r"[A-Z][A-Z0-9_]{0,63}"), "UNRECOGNIZED"),
+                      "plugin_code": (re.compile(r"[A-Z][A-Z0-9_]{0,63}"), "UNRECOGNIZED"),
+                      "execution": (re.compile(r"[a-z][a-z_]{0,31}"), "unrecognized"),
+                      "exception": (re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}"), "Exception")}
+
+    @classmethod
+    def failure_details(cls, exc):
+        """Controlled record of a failed refresh: step, codes, exception type.
         Never the exception text, stdout, stderr or remote messages."""
         details = getattr(exc, "details", None)
-        data = {k: v for k, v in (details if isinstance(details, dict) else {}).items()
-                if k in ("step", "code", "plugin_code", "execution", "cause") and isinstance(v, str)}
-        data.setdefault("step", "refresh")
-        data["exception"] = type(exc).__name__
+        raw = dict(details) if isinstance(details, dict) else {}
+        raw.setdefault("step", getattr(exc, "inbox_step", None) or "refresh")
+        raw["exception"] = type(exc).__name__
+        data = {}
+        for name, (pattern, fallback) in cls.FAILURE_FIELDS.items():
+            value = raw.get(name)
+            if value is not None:
+                data[name] = value if isinstance(value, str) and pattern.fullmatch(value) else fallback
         return data
 
     def record_refresh_failure(self, key, exc):
@@ -230,9 +247,10 @@ class Pipeline:
         if alert:
             decision["refresh_alerted"] = now
         self.store.update_pr(key, decision=decision, refreshed_at=now)
-        self.store.add_event(key, "error", f"refresh failed: {str(exc)[:500]}", data)
+        # Fixed template from controlled fields only; str(exc) can carry gh stderr.
+        where = data["step"] + (f" ({data['code']})" if data.get("code") else "")
+        self.store.add_event(key, "error", f"refresh failed at {where}: {data['exception']}", data)
         if alert:
-            where = data["step"] + (f" ({data['code']})" if data.get("code") else "")
             self.store.add_event(key, "alert", f"refresh failed {failures} times in a row at {where}; "
                                  f"next try in {retry_in // 60} min", data)
 
@@ -335,42 +353,6 @@ class Pipeline:
                 state.update(ok=True, note=f"{found} new", checked=time.time())
             except Exception as exc:
                 state.update(ok=False, note=str(exc)[:300], checked=time.time())
-                self.record_source_failure(name, state, exc)
-
-    @staticmethod
-    def source_failure_kind(exc):
-        """(kind, exit_code): timeout, nonzero_exit (with its code) or error."""
-        if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
-            return "timeout", None
-        if isinstance(exc, subprocess.CalledProcessError):
-            return "nonzero_exit", exc.returncode
-        details = getattr(exc, "details", None)
-        if isinstance(details, dict) and details.get("kind") == "nonzero_exit":
-            code = details.get("exit_code")
-            return "nonzero_exit", code if type(code) is int else None
-        return "error", None
-
-    @staticmethod
-    def source_failure_where(exc):
-        """Repo and gh subcommand when known; never message text."""
-        details = getattr(exc, "details", None)
-        call = (details.get("where") if isinstance(details, dict) else None) or getattr(exc, "gh_where", None)
-        parts = [getattr(exc, "source_repo", None), call]
-        where = " ".join(p for p in parts if isinstance(p, str) and p)
-        return re.sub(r"[^A-Za-z0-9_./ -]", "", where)[:160]
-
-    def record_source_failure(self, name, state, exc):
-        """Persist source, error type, location and time (#17). The in-memory note
-        is overwritten by the next success; this row and last_failure are not."""
-        kind, exit_code = self.source_failure_kind(exc)
-        failure = {"source": name, "ts": time.time(), "kind": kind, "exception": type(exc).__name__,
-                   "exit_code": exit_code, "location": self.source_failure_where(exc)}
-        try:
-            self.store.add_source_failure(name, kind, failure["exception"], exit_code, ts=failure["ts"],
-                                          location=failure["location"])
-        except Exception:  # the record must never stop the poll loop
-            pass
-        state["last_failure"] = failure
 
     def slack_clients(self):
         tokens = slack_tokens(self.config)
@@ -780,13 +762,9 @@ class Pipeline:
         since = (datetime.now(timezone.utc) - timedelta(days=source_config["lookback_days"])).strftime("%Y-%m-%d")
         added = 0
         for repo in self.repos:
-            try:
-                items = github.search_issues(
-                    f"repo:{repo} is:pr is:open {qualifier}:{self.login} updated:>={since}"
-                    + ("" if self.config.get("review_own_prs") else f" -author:{self.login}"))
-            except Exception as exc:
-                exc.source_repo = repo  # where it failed, for the source failure record
-                raise
+            items = github.search_issues(
+                f"repo:{repo} is:pr is:open {qualifier}:{self.login} updated:>={since}"
+                + ("" if self.config.get("review_own_prs") else f" -author:{self.login}"))
             for item in items:
                 card, created = self.store.ensure_pr(repo, item["number"], requester={
                     "id": f"{source}:{repo}#{item['number']}", "source": source,
@@ -840,7 +818,11 @@ class Pipeline:
     # ---- per-PR state machine -------------------------------------------
     def advance(self, card):
         key = card["key"]
-        snap = github.fetch_pr(card["repo"], card["number"])
+        try:
+            snap = github.fetch_pr(card["repo"], card["number"])
+        except Exception as exc:
+            exc.inbox_step = "fetch_pr"  # where a refresh failed, for the failure record
+            raise
         head = snap["headRefOid"]
         mine = [r for r in snap.get("latestReviews") or [] if (r.get("author") or {}).get("login") == self.login]
         if card["head_sha"] and card["head_sha"] != head:

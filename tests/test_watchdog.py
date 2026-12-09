@@ -1536,5 +1536,105 @@ class WatchdogRecoveryAccountingTests(unittest.TestCase):
         self.assertEqual(urlparse(watchdog.URL).hostname, "127.0.0.1")
 
 
+class WatchdogLockTests(unittest.TestCase):
+    """#17: one watchdog run at a time, guaranteed by the code, not the scheduler."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        data = Path(self.tmp.name)
+        self.log = data / "watchdog.log"
+        self.lock = data / "watchdog.lock"
+        for patch in (
+            mock.patch.object(watchdog, "DATA", data),
+            mock.patch.object(watchdog, "LOG", self.log),
+            mock.patch.object(watchdog, "STRIKES", data / "watchdog-strikes"),
+            mock.patch.object(watchdog, "_sleep", lambda s: None),
+            mock.patch.object(watchdog, "_today", return_value="2026-12-09"),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_failing_recovery(self):
+        with (
+            mock.patch.object(watchdog, "app_status", side_effect=RuntimeError("pm2 down")),
+            mock.patch.object(watchdog, "pm2", side_effect=OSError("missing pm2")) as m_pm2,
+            mock.patch.object(watchdog, "answers", return_value=False),
+        ):
+            rc = watchdog.main()
+        return rc, m_pm2
+
+    def text(self):
+        return self.log.read_text(encoding="utf-8") if self.log.exists() else ""
+
+    def hold(self, pid, since):
+        self.lock.write_text(f"{pid} {since}", encoding="utf-8")
+
+    def dead_pid(self):
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait()
+        return proc.pid
+
+    def test_second_run_is_skipped_without_counting(self):
+        self.run_failing_recovery()
+        before = watchdog.load_state()
+        self.hold(os.getpid(), time.time())
+        rc, m_pm2 = self.run_failing_recovery()
+        self.assertEqual(rc, 0)
+        m_pm2.assert_not_called()
+        after = watchdog.load_state()
+        self.assertEqual((after["attempts"], after["failed"]), (before["attempts"], before["failed"]))
+        self.assertEqual(after["alert"], before["alert"])
+        self.assertIn(f"previous run still active (pid {os.getpid()} since", self.text())
+        self.assertIn("); skipped", self.text())
+        self.assertTrue(self.lock.exists(), "a skipped run must not remove the other run's lock")
+
+    def test_lock_is_exclusive_and_released(self):
+        held = watchdog.acquire_lock()
+        self.assertIsNotNone(held)
+        self.assertIsNone(watchdog.acquire_lock(), "the lock must be exclusive")
+        pid, _ = self.lock.read_text(encoding="utf-8").split()
+        self.assertEqual(int(pid), os.getpid())
+        watchdog.release_lock(held)
+        self.assertFalse(self.lock.exists())
+        self.run_failing_recovery()
+        self.assertFalse(self.lock.exists(), "a finished run releases its lock")
+
+    def test_lock_of_a_dead_process_is_taken_over(self):
+        pid = self.dead_pid()
+        self.assertFalse(watchdog.pid_alive(pid))
+        self.assertTrue(watchdog.pid_alive(os.getpid()))
+        self.hold(pid, time.time())
+        rc, m_pm2 = self.run_failing_recovery()
+        self.assertEqual(rc, 1)
+        m_pm2.assert_called()
+        self.assertIn(f"stale lock taken over (pid {pid}", self.text())
+        self.assertEqual(watchdog.load_state()["attempts"], 1)
+        self.assertFalse(self.lock.exists())
+
+    def test_lock_older_than_the_limit_is_taken_over(self):
+        self.assertGreater(watchdog.LOCK_STALE_SECONDS, 200)
+        self.hold(os.getpid(), time.time() - watchdog.LOCK_STALE_SECONDS - 1)
+        rc, m_pm2 = self.run_failing_recovery()
+        m_pm2.assert_called()
+        self.assertIn("stale lock taken over", self.text())
+
+    def test_unreadable_lock_is_taken_over_only_when_old(self):
+        self.lock.write_text("garbage", encoding="utf-8")
+        _, m_pm2 = self.run_failing_recovery()
+        m_pm2.assert_not_called()
+        old = time.time() - watchdog.LOCK_STALE_SECONDS - 1
+        self.lock.write_text("garbage", encoding="utf-8")
+        os.utime(self.lock, (old, old))
+        _, m_pm2 = self.run_failing_recovery()
+        m_pm2.assert_called()
+
+    def test_lock_is_released_after_an_exception(self):
+        with mock.patch.object(watchdog, "load_state", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                watchdog.main()
+        self.assertFalse(self.lock.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

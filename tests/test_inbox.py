@@ -2624,7 +2624,7 @@ def app_ok(operation, result):
         "repo": MC_REPO, "operation": operation, "execution": "completed"}}), "")
 
 
-def app_fail(error_code="HTTP_502", execution="not_executed"):
+def app_fail(error_code="GITHUB_HTTP_502", execution="not_executed"):
     # Remote text and stderr must never reach an error, an event or the card.
     return subprocess.CompletedProcess([], 1, json.dumps({
         "ok": False, "errorCode": error_code, "execution": execution,
@@ -2657,15 +2657,15 @@ class StepErrorTest(unittest.TestCase):
             self.assertNotIn(secret, text)
 
     def test_identity_failure_names_step_code_and_execution(self):
-        exc = self.run_steps([app_fail("INSTALLATION_TOKEN_FAILED")], self.submit)
+        exc = self.run_steps([app_fail("INSTALLATION_NOT_FOUND")], self.submit)
         self.assertEqual(exc.details(), {"code": "APP_REQUEST_FAILED", "step": "identity",
-                                         "plugin_code": "INSTALLATION_TOKEN_FAILED", "execution": "not_executed"})
+                                         "plugin_code": "INSTALLATION_NOT_FOUND", "execution": "not_executed"})
         self.assert_clean(exc)
 
     def test_get_pull_failure_names_step(self):
-        exc = self.run_steps([app_ok("identity", app_identity()), app_fail("HTTP_502")], self.submit)
+        exc = self.run_steps([app_ok("identity", app_identity()), app_fail("GITHUB_HTTP_502")], self.submit)
         self.assertEqual(exc.details()["step"], "get_pull")
-        self.assertEqual(exc.details()["plugin_code"], "HTTP_502")
+        self.assertEqual(exc.details()["plugin_code"], "GITHUB_HTTP_502")
         self.assertFalse(exc.unknown)
         self.assert_clean(exc)
 
@@ -2688,11 +2688,11 @@ class StepErrorTest(unittest.TestCase):
         self.assertEqual(exc.details(), {"code": "APP_TRANSPORT_UNCERTAIN", "step": "submit_review"})
 
     def test_reconcile_keeps_unresolved_code_but_records_failing_step(self):
-        exc = self.run_steps([app_ok("identity", app_identity()), app_fail("HTTP_502")],
+        exc = self.run_steps([app_ok("identity", app_identity()), app_fail("GITHUB_HTTP_502")],
                              lambda: self.app.Client().reconcile(MC_REPO, 1, HEAD, MC_MARKER))
         self.assertTrue(exc.unknown)
         self.assertEqual(exc.details(), {"code": "APP_REVIEW_UNRESOLVED", "step": "get_pull", "cause": "APP_REQUEST_FAILED",
-                                         "plugin_code": "HTTP_502", "execution": "not_executed"})
+                                         "plugin_code": "GITHUB_HTTP_502", "execution": "not_executed"})
 
     def test_plugin_fields_outside_the_whitelist_shape_are_not_copied(self):
         exc = self.run_steps([app_fail("token ghs_abc remote secret", "remote secret <b>")], self.submit)
@@ -2702,19 +2702,26 @@ class StepErrorTest(unittest.TestCase):
         exc = self.run_steps([subprocess.CompletedProcess([], 1, json.dumps({"ok": False}), "")], self.submit)
         self.assertEqual(exc.details(), {"code": "APP_REQUEST_FAILED", "step": "identity"})
 
+    def test_app_error_maps_undefined_receipt_values_to_fallbacks(self):
+        exc = self.run_steps([app_fail("PRIVATE_REPO_ALPHA", "private_account")], self.submit)
+        self.assertEqual(exc.details()["plugin_code"], "UNRECOGNIZED")
+        self.assertEqual(exc.details()["execution"], "unrecognized")
+        exc = self.run_steps([app_fail("GITHUB_HTTP_503", "unknown")], self.submit)
+        self.assertEqual((exc.details()["plugin_code"], exc.details()["execution"]), ("GITHUB_HTTP_503", "unknown"))
+
     def test_github_wrappers_carry_step_details(self):
         with mock.patch.object(self.app.subprocess, "run",
-                               side_effect=[app_ok("identity", app_identity()), app_fail("HTTP_502")]):
+                               side_effect=[app_ok("identity", app_identity()), app_fail("GITHUB_HTTP_502")]):
             with self.assertRaises(github.GitHubError) as ctx:
                 github.submit_agent_review(MC_REPO, 1, HEAD, "body", marker=MC_MARKER)
         self.assertNotIsInstance(ctx.exception, github.GitHubWriteUnknown)
         self.assertEqual(ctx.exception.details["step"], "get_pull")
-        self.assertEqual(ctx.exception.details["plugin_code"], "HTTP_502")
-        with mock.patch.object(self.app.subprocess, "run", side_effect=[app_fail("HTTP_401")]):
+        self.assertEqual(ctx.exception.details["plugin_code"], "GITHUB_HTTP_502")
+        with mock.patch.object(self.app.subprocess, "run", side_effect=[app_fail("GITHUB_HTTP_401")]):
             with self.assertRaises(github.GitHubWriteUnknown) as ctx:
                 github.reconcile_agent_review(MC_REPO, 1, HEAD, MC_MARKER)
         self.assertEqual(ctx.exception.details["step"], "identity")
-        self.assertEqual(ctx.exception.details["plugin_code"], "HTTP_401")
+        self.assertEqual(ctx.exception.details["plugin_code"], "GITHUB_HTTP_401")
 
 
 class RefreshFailureTest(unittest.TestCase):
@@ -2743,7 +2750,7 @@ class RefreshFailureTest(unittest.TestCase):
     def publish_fails_at_get_pull(self, repo, number):
         # The real chain: App step failure -> AppError -> GitHubError -> pipeline.tick.
         with mock.patch.object(self.app.subprocess, "run",
-                               side_effect=[app_ok("identity", app_identity()), app_fail("HTTP_502")]):
+                               side_effect=[app_ok("identity", app_identity()), app_fail("GITHUB_HTTP_502")]):
             github.submit_agent_review(MC_REPO, 1, HEAD, "body", marker=MC_MARKER)
 
     def fail_ticks(self, n, error=None):
@@ -2763,7 +2770,7 @@ class RefreshFailureTest(unittest.TestCase):
         data = event["data"]
         self.assertEqual(data["step"], "get_pull")
         self.assertEqual(data["code"], "APP_REQUEST_FAILED")
-        self.assertEqual(data["plugin_code"], "HTTP_502")
+        self.assertEqual(data["plugin_code"], "GITHUB_HTTP_502")
         self.assertEqual(data["execution"], "not_executed")
         self.assertEqual(data["exception"], "GitHubError")
         self.assertEqual(data["failures"], 1)
@@ -2829,7 +2836,7 @@ class RefreshFailureTest(unittest.TestCase):
         self.assertEqual(failure["failures"], 3)
         self.assertEqual(failure["step"], "get_pull")
         self.assertEqual(failure["code"], "APP_REQUEST_FAILED")
-        self.assertEqual(failure["plugin_code"], "HTTP_502")
+        self.assertEqual(failure["plugin_code"], "GITHUB_HTTP_502")
         self.assertTrue(failure["publish"])
         self.assertTrue(failure["alert"])
         self.assertGreater(failure["next_retry_at"], time.time())
@@ -2899,6 +2906,57 @@ class RefreshFailureTest(unittest.TestCase):
         self.assertEqual(self.pipe.refresh_interval(self.store.get_pr(self.key)), 1200)
         self.store.update_pr(self.key, decision={"error_count": 9})
         self.assertEqual(self.pipe.refresh_interval(self.store.get_pr(self.key)), 3600)
+
+    UNDEFINED_CODE = "PRIVATE_REPO_ALPHA"      # fits the old regex, not a code the bundle emits
+    UNDEFINED_EXECUTION = "private_account"
+
+    def fails_with(self, code, execution):
+        def fail(repo, number):
+            with mock.patch.object(self.app.subprocess, "run",
+                                   side_effect=[app_ok("identity", app_identity()), app_fail(code, execution)]):
+                github.submit_agent_review(MC_REPO, 1, HEAD, "body", marker=MC_MARKER)
+        return fail
+
+    def test_shaped_but_undefined_plugin_values_never_reach_records(self):
+        import server
+        self.fail_ticks(self.config["refresh_backoff"]["alert_after"],
+                        error=self.fails_with(self.UNDEFINED_CODE, self.UNDEFINED_EXECUTION))
+        events = self.store.events(self.key)
+        error = [e for e in events if e["kind"] == "error"][0]
+        self.assertEqual(error["data"]["step"], "get_pull")
+        self.assertEqual(error["data"]["plugin_code"], "UNRECOGNIZED")
+        self.assertEqual(error["data"]["execution"], "unrecognized")
+        card = self.store.get_pr(self.key)
+        summary = server.card_summary(card)
+        self.assertEqual(summary["refresh_failure"]["plugin_code"], "UNRECOGNIZED")
+        outputs = {"events": events, "card": card, "summary": summary, "state": self.api_state(server)}
+        for name, value in outputs.items():
+            text = json.dumps(value, ensure_ascii=False, default=str)
+            self.assertNotIn(self.UNDEFINED_CODE, text, name)
+            self.assertNotIn(self.UNDEFINED_EXECUTION, text, name)
+
+    def test_codes_the_pinned_bundle_emits_are_kept(self):
+        for code, execution in (("GITHUB_HTTP_502", "not_executed"), ("INSTALLATION_NOT_FOUND", "not_executed"),
+                                ("INTERNAL_ERROR", "not_executed"), ("STALE_HEAD", "unknown")):
+            with self.subTest(code=code):
+                self.store.conn.execute("DELETE FROM events")
+                self.fail_ticks(1, error=self.fails_with(code, execution))
+                data = self.errors()[0]["data"]
+                self.assertEqual((data["plugin_code"], data["execution"]), (code, execution))
+
+    def test_failure_fields_are_enumerated_not_shape_checked(self):
+        exc = github.GitHubError("x", details={"step": "private_step", "code": self.UNDEFINED_CODE,
+                                               "cause": self.UNDEFINED_CODE, "plugin_code": "GITHUB_HTTP_999",
+                                               "execution": self.UNDEFINED_EXECUTION})
+        data = self.pipe.failure_details(exc)
+        self.assertEqual(data, {"step": "unrecognized", "code": "UNRECOGNIZED", "cause": "UNRECOGNIZED",
+                                "plugin_code": "UNRECOGNIZED", "execution": "unrecognized",
+                                "exception": "GitHubError"})
+        known = github.GitHubError("x", details={"step": "list_reviews", "code": "APP_REVIEW_UNRESOLVED",
+                                                 "cause": "APP_REQUEST_FAILED", "plugin_code": "WRITE_OUTCOME_UNKNOWN",
+                                                 "execution": "unknown"})
+        self.assertEqual(self.pipe.failure_details(known)["cause"], "APP_REQUEST_FAILED")
+        self.assertEqual(self.pipe.failure_details(known)["plugin_code"], "WRITE_OUTCOME_UNKNOWN")
 
     def api_state(self, server):
         sent = {}

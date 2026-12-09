@@ -560,7 +560,7 @@ class WatchdogProcessTests(unittest.TestCase):
                     finally:
                         self._cleanup_recorded_pids()
                         if "worker" in locals():
-                            worker.join(timeout=2.0)
+                            worker.join(timeout=2.0)  # noqa: F821 - only reached when locals() still holds it (deleted above)
                         time.sleep(0.05)
                         gc.collect()
 
@@ -600,7 +600,7 @@ class WatchdogProcessTests(unittest.TestCase):
                     finally:
                         self._cleanup_recorded_pids()
                         if "worker_cs" in locals():
-                            worker_cs.join(timeout=2.0)
+                            worker_cs.join(timeout=2.0)  # noqa: F821 - only reached when locals() still holds it (deleted above)
                         time.sleep(0.05)
                         gc.collect()
                 res_warnings = [w for w in caught_warnings if issubclass(w.category, ResourceWarning)]

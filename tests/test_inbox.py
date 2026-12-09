@@ -2921,6 +2921,70 @@ class SourceFailureRecordTest(unittest.TestCase):
         self.assertEqual(len(self.store.source_failures("github_assigned")), 2)
         self.assertEqual(restarted.status["sources"]["github_assigned"]["last_failure"]["kind"], "nonzero_exit")
 
+    def test_where_names_repo_and_gh_subcommand_only(self):
+        self.poll(self.gh_timeout)
+        self.poll(self.gh_exit(1))
+        rows = self.store.source_failures("github_assigned")
+        self.assertEqual([r["location"] for r in rows],
+                         ["good-night-oppie/MontClip api search/issues"] * 2)
+        self.assertNotIn("secret", json.dumps(rows))
+
+    def test_summary_counts_by_source_kind_and_where(self):
+        now = time.time()
+        add = self.store.add_source_failure
+        add("github_assigned", "timeout", "TimeoutExpired", ts=now - 10, location="r1 api search/issues")
+        add("github_assigned", "timeout", "TimeoutExpired", ts=now - 20, location="r1 api search/issues")
+        add("github_assigned", "nonzero_exit", "GitHubError", 1, ts=now - 30, location="r1 api search/issues")
+        add("slack", "error", "RuntimeError", ts=now - 40)
+        summary = self.store.source_failure_summary(now=now)
+        self.assertEqual(summary["total"], 4)
+        self.assertEqual(summary["window_seconds"], 86400)
+        self.assertEqual(summary["by"], [
+            {"source": "github_assigned", "kind": "timeout", "where": "r1 api search/issues", "count": 2},
+            {"source": "github_assigned", "kind": "nonzero_exit", "where": "r1 api search/issues", "count": 1},
+            {"source": "slack", "kind": "error", "where": "", "count": 1}])
+
+    def test_summary_window_is_the_last_24_hours(self):
+        now = 1_800_000_000.0
+        add = self.store.add_source_failure
+        add("github_assigned", "timeout", "TimeoutExpired", ts=now - 86400)          # exactly 24 h: inside
+        add("github_assigned", "timeout", "TimeoutExpired", ts=now - 86400 - 0.5)    # just outside
+        add("github_assigned", "timeout", "TimeoutExpired", ts=now - 3 * 86400)
+        summary = self.store.source_failure_summary(now=now)
+        self.assertEqual(summary["total"], 1)
+        self.assertEqual(summary["by"][0]["count"], 1)
+        self.assertEqual(self.store.source_failure_summary(now=now + 1)["total"], 0)
+
+    def test_state_api_shows_the_24h_summary(self):
+        import server
+        self.poll(self.gh_timeout)
+        sent = {}
+        h = server.Handler.__new__(server.Handler)
+        h.path = "/api/state"
+        h.headers = {"Host": "127.0.0.1"}
+        h.server = SimpleNamespace(app={"store": self.store, "pipeline": self.pipe}, tailnet=None)
+        h._send = lambda status, payload, *a: sent.update(payload=payload)
+        h.do_GET()
+        summary = sent["payload"]["status"]["source_failures_24h"]
+        self.assertEqual(summary["total"], 1)
+        self.assertEqual(summary["by"][0]["kind"], "timeout")
+        self.assertNotIn("source_failures_24h", self.pipe.status, "a read-only view, not pipeline state")
+
+    def test_an_earlier_table_without_location_is_migrated(self):
+        self.store.conn.close()
+        path = Path(self.tmp.name) / "old.sqlite3"
+        import sqlite3
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE source_failures (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, "
+                     "ts REAL NOT NULL, kind TEXT NOT NULL, exception TEXT NOT NULL, exit_code INTEGER)")
+        conn.execute("INSERT INTO source_failures (source, ts, kind, exception) VALUES ('slack', ?, 'error', 'X')",
+                     (time.time(),))
+        conn.commit()
+        conn.close()
+        self.store = Store(path)
+        self.assertEqual(self.store.source_failures()[0]["location"], "")
+        self.assertEqual(self.store.source_failure_summary()["total"], 1)
+
     def test_old_records_are_pruned(self):
         self.store.add_source_failure("github_assigned", "timeout", "TimeoutExpired", ts=time.time() - 40 * 86400)
         self.poll(self.gh_timeout)

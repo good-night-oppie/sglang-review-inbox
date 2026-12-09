@@ -1754,6 +1754,107 @@ class AutonomousTest(unittest.TestCase):
         self.store.update_pr(self.key, review=dict(card["review"], diff_fp="fp-1"))
         self.snap = snapshot(head=NEW_HEAD, labels=["run-ci"], rollup=[check("unit")])
 
+    # ---- daily review budget: a review whose head moved before any use is not charged (#16) ----
+    def charged(self):
+        return self.store.count_charged_reviews(0)
+
+    def test_reviews_of_heads_that_moved_before_use_are_not_charged(self):
+        """Replay of #16: 7 reviews finish after the author already pushed again."""
+        heads = [c * 40 for c in "1234567"] + ["8" * 40]
+        pushes = iter(heads[1:])
+        self.snap = snapshot(head=heads[0], labels=["run-ci"], rollup=[check("unit")])
+        self.config["agent"]["daily_review_limit"] = 2  # without the fix the replay stops after 2 runs
+        runs = []
+
+        def pushed_while_reviewing(config, workspace, *args):
+            runs.append(workspace.head)
+            nxt = next(pushes, None)
+            if nxt:  # the author pushes again before the review finishes
+                self.snap = snapshot(head=nxt, labels=["run-ci"], rollup=[check("unit")])
+            return self.fake_agent_review(config, workspace, *args)
+
+        with mock.patch.object(agent, "review", side_effect=pushed_while_reviewing):
+            for _ in range(len(heads)):
+                self.advance()
+            card = self.advance()  # the last review is used on its own head
+        self.assertEqual(runs, heads)  # every head was reviewed, the budget never blocked
+        self.assertEqual(self.store.count_events("review", 0), 8)  # the timeline still shows every run
+        self.assertEqual(self.charged(), 1)  # 7 stale runs cost nothing: < 7
+        self.assertEqual(card["review_head"], heads[-1])
+        self.assertEqual([w[1] for w in self.writes if w[0] == "COMMENT"], [heads[-1]])
+        notes = [e["message"] for e in self.store.events(self.key, 100)]
+        self.assertEqual(sum("not charged" in m for m in notes), 7)
+
+    def test_review_used_on_its_head_is_charged(self):
+        self.advance()
+        self.advance()
+        self.advance()
+        self.assertEqual(self.store.count_events("review", 0), 1)
+        self.assertEqual(self.charged(), 1)
+
+    def test_published_review_is_charged_after_a_push(self):
+        self.reviewed_then_pushed(published=True)
+        self.advance()  # new head: new review
+        self.assertEqual(self.store.count_events("review", 0), 2)
+        self.assertEqual(self.charged(), 2)  # no free review for the published one
+
+    def test_review_seen_on_its_head_but_not_published_is_charged(self):
+        self.config["policy"]["auto_publish_findings"] = False  # it waits for you instead of posting
+        self.verdict = "changes_needed"
+        self.findings = [{"severity": "blocker", "category": "correctness", "path": "a.py", "line": 3,
+                          "title": "Empty batch crashes", "scenario": "s", "evidence": "", "fix": "guard it",
+                          "comment": "[P1] x", "kind": "bug"}]
+        self.advance()  # review on HEAD
+        card = self.advance()  # the review was acted on on its own head before the push
+        self.assertEqual(card["stage"], "needs_author")
+        self.assertEqual([w for w in self.writes if w[0] == "COMMENT"], [])  # nothing posted
+        self.snap = snapshot(head=NEW_HEAD, labels=["run-ci"], rollup=[check("unit")])
+        self.advance()
+        self.assertEqual(self.store.count_events("review", 0), 2)
+        self.assertEqual(self.charged(), 2)
+
+    def failed_publish_then_push(self, error):
+        self.verdict = "changes_needed"
+        self.findings = [{"severity": "blocker", "category": "correctness", "path": "a.py", "line": 3,
+                          "title": "Empty batch crashes", "scenario": "s", "evidence": "", "fix": "guard it",
+                          "comment": "[P1] x", "kind": "bug"}]
+        self.advance()  # review on HEAD
+        with mock.patch.object(github.review_app.Client, "submit", side_effect=error), \
+                contextlib.suppress(github.GitHubError):
+            self.advance()  # publishing fails
+        self.assertEqual([w for w in self.writes if w[0] == "COMMENT"], [])
+        self.snap = snapshot(head=NEW_HEAD, labels=["run-ci"], rollup=[check("unit")])
+        self.advance()  # new head: new review
+        self.assertEqual(self.store.count_events("review", 0), 2)
+
+    def test_review_whose_publish_failed_is_charged(self):
+        self.failed_publish_then_push(github.GitHubError("502"))
+        self.assertEqual(self.charged(), 2)
+
+    def test_review_whose_publish_is_unresolved_is_charged(self):
+        self.failed_publish_then_push(github.GitHubWriteUnknown("timeout"))
+        self.assertEqual(self.charged(), 2)
+
+    def test_review_whose_publish_failed_before_the_poll_saw_it_is_charged(self):
+        """A publish tried (and failed) by hand before the next poll is not 'never published'."""
+        self.verdict = "changes_needed"
+        self.findings = [{"severity": "blocker", "category": "correctness", "path": "a.py", "line": 3,
+                          "title": "Empty batch crashes", "scenario": "s", "evidence": "", "fix": "guard it",
+                          "comment": "[P1] x", "kind": "bug"}]
+        self.advance()  # review on HEAD, not yet seen by a poll
+        with mock.patch.object(github.review_app.Client, "submit", side_effect=github.GitHubError("502")), \
+                self.assertRaises(github.GitHubError):
+            self.pipe.publish_findings(self.key, by="agent")
+        self.snap = snapshot(head=NEW_HEAD, labels=["run-ci"], rollup=[check("unit")])
+        self.advance()
+        self.assertEqual(self.charged(), 2)
+
+    def test_old_review_events_stay_charged(self):
+        """Events written before this change carry no head and are never refunded."""
+        self.store.add_event(self.key, "review", "agent review done: lgtm, 0 finding(s) kept", {"seconds": 1})
+        self.store.uncharge_review(self.key, HEAD, "test")
+        self.assertEqual(self.charged(), 1)
+
     def test_head_that_only_merged_main_keeps_its_review(self):
         self.reviewed_then_pushed(published=True)
         calls, fake = self.counting_review()

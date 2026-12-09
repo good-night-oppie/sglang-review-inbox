@@ -258,11 +258,10 @@ class Store:
         return row[0]
 
     # ---- daily agent-review budget ----------------------------------------
-    # A `review` event is one agent review run and counts against
-    # agent.daily_review_limit, unless it was later marked `uncharged`: its head
+    # A `review` event is one agent review run (data.run_id, data.head) and counts
+    # against agent.daily_review_limit, unless it was marked `uncharged`: its head
     # moved before the result was used or published, so nothing came of it.
-    # Events written before reviews recorded their head have no `head` and are
-    # never refunded: they keep counting as they always did.
+    # Events written before run ids existed are never refunded: they keep counting.
     def count_charged_reviews(self, since):
         with self.lock:
             row = self.conn.execute(
@@ -270,16 +269,50 @@ class Store:
                 "AND json_extract(data, '$.uncharged') IS NULL", (since,)).fetchone()
         return row[0]
 
-    def uncharge_review(self, key, head, reason):
-        """Refund the latest review run of `head` on this PR. Returns whether one was found."""
-        with self.lock:
-            updated = self.conn.execute(
-                "UPDATE events SET data=json_set(data, '$.uncharged', ?) WHERE id=("
-                "SELECT MAX(id) FROM events WHERE pr_key=? AND kind='review' "
-                "AND json_extract(data, '$.head')=?) AND json_extract(data, '$.uncharged') IS NULL",
-                (reason, key, head)).rowcount
-            self.conn.commit()
-        return bool(updated)
+    def record_review(self, key, review, head, message, data):
+        """Save a finished review on its card and charge it, in one transaction:
+        a crash leaves neither, so no result is ever usable without its charge."""
+        now = time.time()
+        with self.lock, self.conn:
+            self.conn.execute("UPDATE prs SET review=?, review_head=?, updated_at=? WHERE key=?",
+                              (json.dumps(review, ensure_ascii=False), head, now, key))
+            self.conn.execute("INSERT INTO events (pr_key, ts, kind, message, data) VALUES (?, ?, 'review', ?, ?)",
+                              (key, now, message, json.dumps(data, ensure_ascii=False)))
+
+    def mark_review_seen(self, key, head):
+        """The review of `head` was used on that head: it stays charged from now on."""
+        with self.lock, self.conn:
+            self.conn.execute("UPDATE prs SET review=json_remove(review, '$.unseen') WHERE key=? AND review_head=? "
+                              "AND json_extract(review, '$.unseen') IS NOT NULL", (key, head))
+
+    def refund_stale_review(self, key):
+        """Judge whether the card's unseen review went stale and refund its run,
+        in one transaction: a crash leaves it unseen, to be judged again. Stale:
+        the head moved on and no review:* action (publish, even a failed or
+        unresolved one) exists for the reviewed head. Returns whether a run was
+        refunded; judging again afterwards refunds nothing."""
+        with self.lock, self.conn:
+            row = self.conn.execute("SELECT review, review_head, head_sha FROM prs WHERE key=?", (key,)).fetchone()
+            review = json.loads(row["review"] or "null") or {} if row else {}
+            old = row["review_head"] if row else ""
+            if not review.get("unseen") or not old or old == row["head_sha"]:
+                return False
+            self.conn.execute("UPDATE prs SET review=json_remove(review, '$.unseen') WHERE key=?", (key,))
+            if not review.get("run_id") or self.conn.execute(
+                    "SELECT 1 FROM actions WHERE pr_key=? AND head=? AND event LIKE 'review:%'",
+                    (key, old)).fetchone():
+                return False
+            refunded = self.conn.execute(
+                "UPDATE events SET data=json_set(data, '$.uncharged', ?) WHERE pr_key=? AND kind='review' "
+                "AND json_extract(data, '$.run_id')=? AND json_extract(data, '$.uncharged') IS NULL",
+                (f"head moved to {row['head_sha']} before the review was used", key, review["run_id"])).rowcount
+            if refunded:
+                self.conn.execute(
+                    "INSERT INTO events (pr_key, ts, kind, message, data) VALUES (?, ?, 'decision', ?, ?)",
+                    (key, time.time(), f"review of {old[:8]} not charged against the daily review budget: the PR "
+                     f"moved to {row['head_sha'][:8]} before it was used or published",
+                     json.dumps({"run_id": review["run_id"]})))
+            return bool(refunded)
 
     # ---- agent token usage ---------------------------------------------
     def add_usage(self, job, tokens, ts=None):

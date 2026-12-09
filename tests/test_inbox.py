@@ -2759,7 +2759,7 @@ class RefreshFailureTest(unittest.TestCase):
     def test_refresh_failure_event_records_step_code_and_exception_type(self):
         self.fail_ticks(1)
         event = self.errors()[0]
-        self.assertTrue(event["message"].startswith("refresh failed: "))
+        self.assertEqual(event["message"], "refresh failed at get_pull (APP_REQUEST_FAILED): GitHubError")
         data = event["data"]
         self.assertEqual(data["step"], "get_pull")
         self.assertEqual(data["code"], "APP_REQUEST_FAILED")
@@ -2773,7 +2773,7 @@ class RefreshFailureTest(unittest.TestCase):
         self.fail_ticks(1, error=TimeoutError("gh timed out"))
         data = self.errors()[0]["data"]
         self.assertEqual(data["exception"], "TimeoutError")
-        self.assertEqual(data["step"], "refresh")
+        self.assertEqual(data["step"], "fetch_pr")
         self.assertEqual(data["failures"], 1)
 
     def test_consecutive_failures_back_off_with_a_cap(self):
@@ -2836,6 +2836,69 @@ class RefreshFailureTest(unittest.TestCase):
         state = self.api_state(server)
         self.assertEqual([item["key"] for item in state["refresh_failing"]], [self.key])
         self.assertEqual(state["cards"][0]["refresh_failure"]["step"], "get_pull")
+
+    MARK = "SYNTH-STDERR-MARK-7f3a"
+
+    def gh_fails_with_marker(self, *a, **k):
+        return subprocess.CompletedProcess(a[0], 1, "", f"HTTP 404: token {self.MARK} not found")
+
+    def test_gh_stderr_never_reaches_events_card_or_state(self):
+        import server
+        with mock.patch.object(github.subprocess, "run", side_effect=self.gh_fails_with_marker):
+            for _ in range(self.config["refresh_backoff"]["alert_after"]):
+                self.pipe.refresh_all = True
+                self.pipe.tick()  # the real failure branch: fetch_pr -> gh -> GitHubError
+        events = self.store.events(self.key)
+        errors = [e for e in events if e["kind"] == "error"]
+        self.assertEqual(len(errors), 3)
+        self.assertEqual(errors[0]["data"]["step"], "fetch_pr")
+        self.assertEqual(errors[0]["data"]["code"], "GH_NONZERO_EXIT")
+        self.assertEqual(errors[0]["data"]["exception"], "GitHubError")
+        self.assertEqual(len([e for e in events if e["kind"] == "alert"]), 1)
+        card = self.store.get_pr(self.key)
+        outputs = {"events": events, "card": card, "summary": server.card_summary(card),
+                   "state": self.api_state(server)}
+        for name, value in outputs.items():
+            self.assertNotIn(self.MARK, json.dumps(value, ensure_ascii=False, default=str), name)
+            self.assertNotIn("HTTP 404", json.dumps(value, ensure_ascii=False, default=str), name)
+
+    def test_uncontrolled_detail_values_are_replaced(self):
+        exc = github.GitHubError("x", details={"step": "get pull; " + self.MARK, "code": "lower " + self.MARK,
+                                               "plugin_code": self.MARK + " <b>", "execution": "x" * 99})
+        data = self.pipe.failure_details(exc)
+        self.assertNotIn(self.MARK, json.dumps(data))
+        self.assertEqual(data["step"], "unrecognized")
+        self.assertEqual(data["code"], "UNRECOGNIZED")
+
+    def test_error_stage_backoff_combines_with_refresh_failures(self):
+        clock = [1_800_000_000.0]
+        self.store.set_stage(self.key, "error", "failure #1")
+        self.store.update_pr(self.key, decision={"error_count": 1}, refreshed_at=clock[0])
+        card = self.store.get_pr(self.key)
+        self.assertEqual(self.pipe.refresh_interval(card), 300)  # stage floor unchanged
+        seen = []
+        with mock.patch("inbox.pipeline.time.time", side_effect=lambda: clock[0]):
+            for _ in range(6):
+                card = self.store.get_pr(self.key)
+                interval = self.pipe.refresh_interval(card)
+                clock[0] += interval - 1
+                self.assertFalse(self.pipe.refresh_due(self.store.get_pr(self.key)))
+                clock[0] += 1
+                self.assertTrue(self.pipe.refresh_due(self.store.get_pr(self.key)))
+                with mock.patch.object(github, "fetch_pr", side_effect=TimeoutError()):
+                    self.pipe.tick()
+                seen.append(self.pipe.refresh_interval(self.store.get_pr(self.key)))
+            self.assertEqual(seen, [600, 1200, 2400, 3600, 3600, 3600])  # doubles, hourly cap
+            with mock.patch.object(self.pipe, "advance"):
+                clock[0] += 3600
+                self.pipe.tick()
+        card = self.store.get_pr(self.key)
+        self.assertNotIn("refresh_failures", card["decision"])
+        self.assertEqual(self.pipe.refresh_interval(card), 300, "recovery returns to the stage interval")
+        self.store.update_pr(self.key, decision={"error_count": 3})
+        self.assertEqual(self.pipe.refresh_interval(self.store.get_pr(self.key)), 1200)
+        self.store.update_pr(self.key, decision={"error_count": 9})
+        self.assertEqual(self.pipe.refresh_interval(self.store.get_pr(self.key)), 3600)
 
     def api_state(self, server):
         sent = {}

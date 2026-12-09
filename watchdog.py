@@ -6,6 +6,14 @@ jj-review-inbox-watchdog (independent of pm2, so it also covers pm2 itself).
 - app present but not online (stopped / errored after too many crashes) -> pm2 restart
 - app online but the dashboard does not answer twice in a row (hung) -> pm2 restart
 Writes one line to watchdog.log only when it acts or something is wrong.
+
+Every recovery attempt is counted (#17): after pm2 returns, the dashboard on
+127.0.0.1 must answer within READY_TIMEOUT or the attempt counts as failed.
+Each attempt logs its result, success included. The first failure of a streak
+logs one ALERT line; recovery (or a healthy check) clears it. Counters and the
+open alert live in watchdog-state.json, and the first run of a new UTC day logs
+one "daily summary" line for the day before. Alerts stay local: log and state
+file only.
 """
 import json
 import math
@@ -31,6 +39,9 @@ PM2 = Path.home() / "AppData" / "Roaming" / "npm" / "pm2.cmd"
 APP = "jj-review-inbox"
 URL = "http://127.0.0.1:8775/api/state"
 HUNG_STRIKES = 2
+STATE_NAME = "watchdog-state.json"
+READY_TIMEOUT = 60  # seconds to wait for the dashboard after a recovery
+READY_INTERVAL = 5
 DRAIN_TIMEOUT = 2
 POST_EXIT_GRACE = 0.1
 TASKKILL_TIMEOUT = 15
@@ -356,14 +367,111 @@ def pm2(*args, timeout=120, capture=None, max_output_bytes=None):
 
 
 def _recover(label, *args, timeout=120):
+    """Run one pm2 recovery command. Returns None on success, else a short reason
+    (error type or exit code only, for the state file)."""
     try:
         res = pm2(*args, timeout=timeout)
     except Exception as exc:
         log(f"{label} failed ({exc.__class__.__name__}: {exc})")
-        return False
+        return f"pm2 {exc.__class__.__name__}"
     if res.returncode != 0:
         log(f"{label} exited with code {res.returncode}")
+        return f"pm2 exit code {res.returncode}"
+    return None
+
+
+_sleep = time.sleep
+
+
+def _today():
+    return time.strftime("%Y-%m-%d", time.gmtime())
+
+
+def _state_path():
+    return DATA / STATE_NAME
+
+
+def _fresh_state(day):
+    return {"day": day, "attempts": 0, "ok": 0, "failed": 0, "alert": None}
+
+
+def load_state():
+    try:
+        state = json.loads(_state_path().read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError()
+    except (OSError, ValueError):
+        return _fresh_state(None)
+    fresh = _fresh_state(state.get("day") if isinstance(state.get("day"), str) else None)
+    for key in ("attempts", "ok", "failed"):
+        value = state.get(key)
+        fresh[key] = value if type(value) is int and value >= 0 else 0
+    fresh["alert"] = state.get("alert") if isinstance(state.get("alert"), dict) else None
+    return fresh
+
+
+def save_state(state):
+    try:
+        DATA.mkdir(parents=True, exist_ok=True)
+        tmp = _state_path().with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+        tmp.replace(_state_path())
+    except OSError:
+        pass
+
+
+def roll_day(state):
+    """Start a new UTC day: one summary line for the previous one. Returns True if changed."""
+    today = _today()
+    if state["day"] == today:
         return False
+    if state["day"]:
+        log(f"daily summary {state['day']} (UTC): attempts {state['attempts']} / ok {state['ok']} / failed {state['failed']}")
+    state.update(day=today, attempts=0, ok=0, failed=0)
+    return True
+
+
+def ready():
+    """Poll the loopback dashboard until it answers or READY_TIMEOUT passes."""
+    waited = 0
+    while True:
+        if answers():
+            return True
+        if waited + READY_INTERVAL > READY_TIMEOUT:
+            return False
+        _sleep(READY_INTERVAL)
+        waited += READY_INTERVAL
+
+
+def recover(state, label, *args, timeout=120):
+    """One counted recovery attempt: pm2 command, then the dashboard must answer."""
+    reason = _recover(label, *args, timeout=timeout)
+    if reason is None and not ready():
+        reason = f"not answering on 127.0.0.1 within {READY_TIMEOUT}s"
+    state["attempts"] += 1
+    if reason is None:
+        state["ok"] += 1
+        log(f"recovery {label}: ok (dashboard answering)")
+        clear_alert(state)
+    else:
+        state["failed"] += 1
+        log(f"recovery {label}: failed ({reason})")
+        alert = state["alert"]
+        if alert is None:
+            state["alert"] = {"since": time.time(), "action": label, "reason": reason, "failures": 1}
+            log(f"ALERT: Review Inbox recovery failing ({label}: {reason}); next try on the next watchdog run")
+        else:
+            alert.update(action=label, reason=reason, failures=int(alert.get("failures", 0)) + 1)
+    save_state(state)
+    return reason is None
+
+
+def clear_alert(state):
+    alert = state["alert"]
+    if alert is None:
+        return False
+    log(f"alert cleared: Review Inbox answering again after {alert.get('failures', 0)} failed attempt(s)")
+    state["alert"] = None
     return True
 
 
@@ -461,35 +569,40 @@ def strikes(n=None):
 
 
 def main():
+    state = load_state()
+    if roll_day(state):
+        save_state(state)
     try:
         status = app_status()
     except Exception as exc:
         log(f"pm2 not answering ({exc.__class__.__name__}); pm2 resurrect")
-        if not _recover("pm2 resurrect", "resurrect"):
+        if not recover(state, "pm2 resurrect", "resurrect"):
             return 1
         strikes(0)
         return 0
     if status is None:
         log(f"{APP} missing from pm2; pm2 start")
         cfg = str(Path(__file__).resolve().parent / "ecosystem.config.js")
-        if not _recover("pm2 start", "start", cfg, "--only", APP):
+        if not recover(state, "pm2 start", "start", cfg, "--only", APP):
             return 1
         strikes(0)
         return 0
     if status != "online":
         log(f"{APP} is {status}; pm2 restart")
-        if not _recover("pm2 restart", "restart", APP):
+        if not recover(state, "pm2 restart", "restart", APP):
             return 1
         strikes(0)
         return 0
     if answers():
         if strikes():
             strikes(0)
+        if clear_alert(state):
+            save_state(state)
         return 0
     n = strikes() + 1
     if n >= HUNG_STRIKES:
         log(f"dashboard not answering {n} checks in a row; pm2 restart")
-        if not _recover("pm2 restart", "restart", APP):
+        if not recover(state, "pm2 restart", "restart", APP):
             strikes(n)
             return 1
         strikes(0)

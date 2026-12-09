@@ -1754,6 +1754,191 @@ class AutonomousTest(unittest.TestCase):
         self.store.update_pr(self.key, review=dict(card["review"], diff_fp="fp-1"))
         self.snap = snapshot(head=NEW_HEAD, labels=["run-ci"], rollup=[check("unit")])
 
+    # ---- daily review budget: a review whose head moved before any use is not charged (#16) ----
+    def charged(self):
+        return self.store.count_charged_reviews(0)
+
+    def test_reviews_of_heads_that_moved_before_use_are_not_charged(self):
+        """Replay of #16: 7 reviews finish after the author already pushed again."""
+        heads = [c * 40 for c in "1234567"] + ["8" * 40]
+        pushes = iter(heads[1:])
+        self.snap = snapshot(head=heads[0], labels=["run-ci"], rollup=[check("unit")])
+        self.config["agent"]["daily_review_limit"] = 2  # without the fix the replay stops after 2 runs
+        runs = []
+
+        def pushed_while_reviewing(config, workspace, *args):
+            runs.append(workspace.head)
+            nxt = next(pushes, None)
+            if nxt:  # the author pushes again before the review finishes
+                self.snap = snapshot(head=nxt, labels=["run-ci"], rollup=[check("unit")])
+            return self.fake_agent_review(config, workspace, *args)
+
+        with mock.patch.object(agent, "review", side_effect=pushed_while_reviewing):
+            for _ in range(len(heads)):
+                self.advance()
+            card = self.advance()  # the last review is used on its own head
+        self.assertEqual(runs, heads)  # every head was reviewed, the budget never blocked
+        self.assertEqual(self.store.count_events("review", 0), 8)  # the timeline still shows every run
+        self.assertEqual(self.charged(), 1)  # 7 stale runs cost nothing: < 7
+        self.assertEqual(card["review_head"], heads[-1])
+        self.assertEqual([w[1] for w in self.writes if w[0] == "COMMENT"], [heads[-1]])
+        notes = [e["message"] for e in self.store.events(self.key, 100)]
+        self.assertEqual(sum("not charged" in m for m in notes), 7)
+
+    def test_review_used_on_its_head_is_charged(self):
+        self.advance()
+        self.advance()
+        self.advance()
+        self.assertEqual(self.store.count_events("review", 0), 1)
+        self.assertEqual(self.charged(), 1)
+
+    def test_published_review_is_charged_after_a_push(self):
+        self.reviewed_then_pushed(published=True)
+        self.advance()  # new head: new review
+        self.assertEqual(self.store.count_events("review", 0), 2)
+        self.assertEqual(self.charged(), 2)  # no free review for the published one
+
+    def test_review_seen_on_its_head_but_not_published_is_charged(self):
+        self.config["policy"]["auto_publish_findings"] = False  # it waits for you instead of posting
+        self.verdict = "changes_needed"
+        self.findings = [{"severity": "blocker", "category": "correctness", "path": "a.py", "line": 3,
+                          "title": "Empty batch crashes", "scenario": "s", "evidence": "", "fix": "guard it",
+                          "comment": "[P1] x", "kind": "bug"}]
+        self.advance()  # review on HEAD
+        card = self.advance()  # the review was acted on on its own head before the push
+        self.assertEqual(card["stage"], "needs_author")
+        self.assertEqual([w for w in self.writes if w[0] == "COMMENT"], [])  # nothing posted
+        self.snap = snapshot(head=NEW_HEAD, labels=["run-ci"], rollup=[check("unit")])
+        self.advance()
+        self.assertEqual(self.store.count_events("review", 0), 2)
+        self.assertEqual(self.charged(), 2)
+
+    def failed_publish_then_push(self, error):
+        self.verdict = "changes_needed"
+        self.findings = [{"severity": "blocker", "category": "correctness", "path": "a.py", "line": 3,
+                          "title": "Empty batch crashes", "scenario": "s", "evidence": "", "fix": "guard it",
+                          "comment": "[P1] x", "kind": "bug"}]
+        self.advance()  # review on HEAD
+        with mock.patch.object(github.review_app.Client, "submit", side_effect=error), \
+                contextlib.suppress(github.GitHubError):
+            self.advance()  # publishing fails
+        self.assertEqual([w for w in self.writes if w[0] == "COMMENT"], [])
+        self.snap = snapshot(head=NEW_HEAD, labels=["run-ci"], rollup=[check("unit")])
+        self.advance()  # new head: new review
+        self.assertEqual(self.store.count_events("review", 0), 2)
+
+    def test_review_whose_publish_failed_is_charged(self):
+        self.failed_publish_then_push(github.GitHubError("502"))
+        self.assertEqual(self.charged(), 2)
+
+    def test_review_whose_publish_is_unresolved_is_charged(self):
+        self.failed_publish_then_push(github.GitHubWriteUnknown("timeout"))
+        self.assertEqual(self.charged(), 2)
+
+    def test_review_whose_publish_failed_before_the_poll_saw_it_is_charged(self):
+        """A publish tried (and failed) by hand before the next poll is not 'never published'."""
+        self.verdict = "changes_needed"
+        self.findings = [{"severity": "blocker", "category": "correctness", "path": "a.py", "line": 3,
+                          "title": "Empty batch crashes", "scenario": "s", "evidence": "", "fix": "guard it",
+                          "comment": "[P1] x", "kind": "bug"}]
+        self.advance()  # review on HEAD, not yet seen by a poll
+        with mock.patch.object(github.review_app.Client, "submit", side_effect=github.GitHubError("502")), \
+                self.assertRaises(github.GitHubError):
+            self.pipe.publish_findings(self.key, by="agent")
+        self.snap = snapshot(head=NEW_HEAD, labels=["run-ci"], rollup=[check("unit")])
+        self.advance()
+        self.assertEqual(self.charged(), 2)
+
+    def test_old_review_events_stay_charged(self):
+        """Events written before this change carry no head or run id and are never refunded."""
+        self.store.add_event(self.key, "review", "agent review done: lgtm, 0 finding(s) kept", {"seconds": 1})
+        # Even a card review that looks unused, with its head moved, has nothing to refund.
+        self.store.update_pr(self.key, review={"findings": [], "verdict": "lgtm", "unseen": True},
+                             review_head=HEAD, head_sha=NEW_HEAD)
+        self.assertFalse(self.store.refund_stale_review(self.key))
+        self.assertEqual(self.charged(), 1)
+        self.assertNotIn("unseen", self.store.get_pr(self.key)["review"])
+
+    # ---- crash safety: saving + charging, and judging stale + refunding, are each one transaction ----
+    def crash_on(self, statement):
+        """Make the next matching write on the pipeline's connection fail, like a crash mid-way."""
+        self.store.conn.execute(f"CREATE TEMP TRIGGER crash {statement} BEGIN SELECT RAISE(ABORT, 'crash'); END")
+
+    def reopen(self):
+        """A restart: everything not committed is gone; a fresh connection sees the file."""
+        self.store.conn.rollback()
+        self.store.conn.close()
+        self.store = Store(Path(self.tmp.name) / "t.sqlite3")
+        self.addCleanup(self.store.conn.close)
+        self.pipe.store = self.store
+
+    def test_crash_between_saving_and_charging_a_review_leaves_neither(self):
+        self.crash_on("BEFORE INSERT ON events WHEN NEW.kind = 'review'")
+        with self.assertRaises(Exception):
+            self.advance()  # the review runs, then the process dies while recording it
+        self.reopen()
+        card = self.store.get_pr(self.key)
+        self.assertEqual((card["review"], card["review_head"]), ({}, ""))  # no result that could be published free
+        self.assertEqual(self.charged(), 0)
+        self.advance()  # the review runs again
+        self.advance()  # and is published on its head
+        self.assertEqual([w[1] for w in self.writes if w[0] == "COMMENT"], [HEAD])
+        self.assertEqual(self.store.count_events("review", 0), 1)
+        self.assertEqual(self.charged(), 1)  # published: charged exactly once
+
+    def stale_review(self):
+        """A review of HEAD finishes after the author already pushed NEW_HEAD."""
+        def pushed_while_reviewing(config, workspace, *args):
+            self.snap = snapshot(head=NEW_HEAD, labels=["run-ci"], rollup=[check("unit")])
+            return self.fake_agent_review(config, workspace, *args)
+
+        with mock.patch.object(agent, "review", side_effect=pushed_while_reviewing):
+            self.advance()
+        self.assertTrue(self.store.get_pr(self.key)["review"]["unseen"])
+
+    def test_crash_between_judging_stale_and_refunding_is_retried(self):
+        self.stale_review()
+        self.crash_on("BEFORE UPDATE ON events WHEN OLD.kind = 'review'")
+        with self.assertRaises(Exception):
+            self.advance()  # judged stale, then the process dies before the refund lands
+        self.reopen()
+        self.assertTrue(self.store.get_pr(self.key)["review"].get("unseen"))  # still to be judged
+        self.assertEqual(self.charged(), 1)
+        self.advance()  # retried: refund, then the review of NEW_HEAD
+        self.advance()
+        self.advance()
+        self.assertEqual(self.store.count_events("review", 0), 2)
+        self.assertEqual(self.charged(), 1)  # only NEW_HEAD's review
+        notes = [e["message"] for e in self.store.events(self.key, 100)]
+        self.assertEqual(sum("not charged" in m for m in notes), 1)  # refunded once
+        self.assertFalse(self.store.refund_stale_review(self.key))  # processing again refunds nothing
+        self.assertEqual(self.charged(), 1)
+
+    def test_review_with_a_publish_record_on_its_head_is_not_refunded(self):
+        self.stale_review()
+        # A publish for HEAD was claimed (say, in flight when the process died) though no poll saw the review.
+        self.assertTrue(self.store.claim_action(self.key, HEAD, "review:findings", {"marker": "m"}))
+        self.advance()
+        self.assertEqual(self.store.count_events("review", 0), 2)
+        self.assertEqual(self.charged(), 2)
+        self.assertNotIn("not charged", " ".join(e["message"] for e in self.store.events(self.key, 100)))
+
+    def test_runs_on_the_same_head_are_charged_and_refunded_separately(self):
+        # Nothing is posted for HEAD: a review:* action on a head blocks refunds for every run of it.
+        self.config["policy"]["auto_approve"] = False
+        self.advance()
+        self.assertEqual(self.advance()["stage"], "ready")  # run 1 on HEAD is used: charged
+        self.store.update_pr(self.key, review={}, review_head="")  # a fresh full review of the same head
+        self.stale_review()  # run 2 on HEAD finishes after the push
+        runs = [json.loads(r[0])["run_id"] for r in self.store.conn.execute(
+            "SELECT data FROM events WHERE kind='review' ORDER BY id")]
+        self.assertEqual(len(set(runs)), 2)
+        self.advance()  # run 2 refunded, NEW_HEAD reviewed
+        refunded = [json.loads(r[0])["run_id"] for r in self.store.conn.execute(
+            "SELECT data FROM events WHERE kind='review' AND json_extract(data, '$.uncharged') IS NOT NULL")]
+        self.assertEqual(refunded, [runs[1]])  # only the stale run, not run 1 of the same head
+        self.assertEqual(self.charged(), 2)
+
     def test_head_that_only_merged_main_keeps_its_review(self):
         self.reviewed_then_pushed(published=True)
         calls, fake = self.counting_review()

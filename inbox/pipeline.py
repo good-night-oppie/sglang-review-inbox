@@ -746,6 +746,9 @@ class Pipeline:
                   "my_review": mine[0].get("state") if mine else ""},
             decision=decision, refreshed_at=time.time())
         card = self.store.get_pr(key)
+        if (card["review"] or {}).get("unseen") and card["review_head"] == head:
+            self.store.mark_review_seen(key, head)  # its own head is still current: used, stays charged
+            card = self.store.get_pr(key)
 
         if snap["state"] != "OPEN":
             merged_by = (snap.get("mergedBy") or {}).get("login", "")
@@ -783,11 +786,14 @@ class Pipeline:
         if (card["review_head"] != head or not card["review"]) and self.carry_over(card, snap):
             card = self.store.get_pr(key)  # only main merged in: the review still stands
         if card["review_head"] != head or not card["review"]:
+            # A review that finished after the author pushed again was never used and
+            # will never be published (publishing is bound to the current head): refund it.
+            self.store.refund_stale_review(key)
             wait = self.agent_gate(card)  # the window and the token cap first: they say when it runs
             if wait:
                 self.store.set_stage(key, "queued", wait)
                 return
-            used = self.store.count_events("review", time.time() - 86400)
+            used = self.store.count_charged_reviews(time.time() - 86400)
             if used >= self.config["agent"]["daily_review_limit"]:
                 self.store.set_stage(key, "queued", f"daily agent-review budget used ({used}/24h), queued")
                 return
@@ -1779,7 +1785,9 @@ class Pipeline:
             verdict = agent.effective_verdict(result, kept)
         finally:
             workspace.cleanup()
-        review = dict(result, findings=kept, dropped=dropped, verdict=verdict,
+        # unseen: no poll has acted on it yet (see Store.refund_stale_review); run_id ties it to its charge.
+        run_id = uuid.uuid4().hex
+        review = dict(result, findings=kept, dropped=dropped, verdict=verdict, unseen=True, run_id=run_id,
                       agent_verdict=result["verdict"], head=head, at=time.time(),
                       skill_commit=skill_commit, runs=[review_info, verify_info],
                       diff_fp=getattr(workspace, "fingerprint", ""), delta_since=since or "")
@@ -1789,15 +1797,14 @@ class Pipeline:
                 review[name] = review.get(name) or earlier_review.get(name, "")
             review["summary"] = (earlier_review.get("summary", "") + f"\nSince {since[:8]}:\n"
                                  + result.get("summary", "")).strip()
-        self.store.update_pr(key, review=review, review_head=head)
+        self.store.record_review(key, review, head,
+                                 (f"agent follow-up review since {since[:8]} done: " if since else "agent review done: ")
+                                 + f"{verdict}, {len(kept)} finding(s) kept, {len(dropped)} rejected by the verifier"
+                                 + (f", skill {skill_commit[:8]}" if skill_commit and not since else ""),
+                                 {"seconds": review_info.get("seconds"), "head": head, "run_id": run_id})
         decision = self.store.get_pr(key)["decision"]
         if decision.get("full_review"):
             self.store.update_pr(key, decision=dict(decision, full_review=False))
-        self.store.add_event(key, "review",
-                             (f"agent follow-up review since {since[:8]} done: " if since else "agent review done: ")
-                             + f"{verdict}, {len(kept)} finding(s) kept, {len(dropped)} rejected by the verifier"
-                             + (f", skill {skill_commit[:8]}" if skill_commit and not since else ""),
-                             {"seconds": review_info.get("seconds")})
 
     def job_ci_triage(self, key, snap, failures):
         """Rules first, free; the agent reads only what they leave, and only when
@@ -1948,6 +1955,7 @@ class Pipeline:
     def publish_app_comment(self, card, head, event, body, comments=(), *, human_confirmed=False, draft_request=None):
         """Single existing publisher, with crash-safe marker and read-only recovery."""
         key = card["key"]
+        self.store.mark_review_seen(key, head)  # a publish was tried: the review stays charged even if it fails
         action = next((a for a in self.store.actions(key) if a["event"] == event and a["head"] == head), None)
         if action:
             if action["phase"] == "done":

@@ -14,7 +14,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
-from . import agent, ci, fixer, github
+from . import agent, ci, fixer, github, review_app
 from .config import is_live, slack_tokens
 from .db import ACTIVE_STAGES, pr_key
 from .skill import SkillSync, SkillSyncError
@@ -204,14 +204,19 @@ class Pipeline:
             return True
         return time.time() - (card["refreshed_at"] or 0) >= self.refresh_interval(card)
 
-    # Every value a failure record keeps must match one of these controlled shapes;
-    # anything else is replaced, so no remote or stderr text can be stored (#17).
-    FAILURE_FIELDS = {"step": (re.compile(r"[a-z][a-z_]{0,31}"), "unrecognized"),
-                      "code": (re.compile(r"[A-Z][A-Z0-9_]{0,63}"), "UNRECOGNIZED"),
-                      "cause": (re.compile(r"[A-Z][A-Z0-9_]{0,63}"), "UNRECOGNIZED"),
-                      "plugin_code": (re.compile(r"[A-Z][A-Z0-9_]{0,63}"), "UNRECOGNIZED"),
-                      "execution": (re.compile(r"[a-z][a-z_]{0,31}"), "unrecognized"),
-                      "exception": (re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}"), "Exception")}
+    # A failure record keeps only enumerated values (#17); anything else is replaced.
+    # step/code/cause are this codebase's own constants; plugin_code/execution are
+    # the values the pinned adapter bundle can emit (see review_app). exception is a
+    # Python class name chosen by local code, so it keeps a name-shape check.
+    FAILURE_STEPS = review_app.OPERATIONS | {"fetch_pr", "refresh"}
+    FAILURE_CODES = review_app.APP_ERROR_CODES | {"GH_NONZERO_EXIT"}
+    FAILURE_FIELDS = {
+        "step": (lambda v: v in Pipeline.FAILURE_STEPS, "unrecognized"),
+        "code": (lambda v: v in Pipeline.FAILURE_CODES, "UNRECOGNIZED"),
+        "cause": (lambda v: v in review_app.APP_ERROR_CODES, "UNRECOGNIZED"),
+        "plugin_code": (lambda v: review_app.known_plugin_code(v) == v, "UNRECOGNIZED"),
+        "execution": (lambda v: v in review_app.EXECUTION_VALUES, "unrecognized"),
+        "exception": (re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}").fullmatch, "Exception")}
 
     @classmethod
     def failure_details(cls, exc):
@@ -222,10 +227,10 @@ class Pipeline:
         raw.setdefault("step", getattr(exc, "inbox_step", None) or "refresh")
         raw["exception"] = type(exc).__name__
         data = {}
-        for name, (pattern, fallback) in cls.FAILURE_FIELDS.items():
+        for name, (allowed, fallback) in cls.FAILURE_FIELDS.items():
             value = raw.get(name)
             if value is not None:
-                data[name] = value if isinstance(value, str) and pattern.fullmatch(value) else fallback
+                data[name] = value if isinstance(value, str) and allowed(value) else fallback
         return data
 
     def record_refresh_failure(self, key, exc):

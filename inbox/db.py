@@ -42,7 +42,15 @@ CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS translations (src TEXT PRIMARY KEY, zh TEXT NOT NULL, ts REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS usage (ts REAL NOT NULL, job TEXT NOT NULL, tokens INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts);
+CREATE TABLE IF NOT EXISTS source_failures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, ts REAL NOT NULL,
+    kind TEXT NOT NULL, exception TEXT NOT NULL, exit_code INTEGER
+);
+CREATE INDEX IF NOT EXISTS source_failures_source ON source_failures(source, id);
 """
+
+# Failed source polls are kept this long (#17); one row per failed poll.
+SOURCE_FAILURE_DAYS = 30
 
 JSON_COLUMNS = ("labels", "meta", "triage", "review", "ci", "decision", "requesters")
 
@@ -256,6 +264,33 @@ class Store:
                 "SELECT COUNT(*) FROM events WHERE kind=? AND ts>=? AND substr(message, 1, ?)=?",
                 (kind, since, len(prefix), prefix)).fetchone()
         return row[0]
+
+    # ---- source poll failures (#17) -------------------------------------
+    def add_source_failure(self, source, kind, exception, exit_code=None, ts=None):
+        """kind: timeout | nonzero_exit | error. No message text, stderr or remote output."""
+        now = time.time()
+        with self.lock:
+            self.conn.execute("INSERT INTO source_failures (source, ts, kind, exception, exit_code) "
+                              "VALUES (?, ?, ?, ?, ?)", (source, ts or now, kind, exception, exit_code))
+            self.conn.execute("DELETE FROM source_failures WHERE ts < ?", (now - SOURCE_FAILURE_DAYS * 86400,))
+            self.conn.commit()
+
+    def source_failures(self, source=None, limit=100):
+        """Newest first."""
+        query, params = "SELECT source, ts, kind, exception, exit_code FROM source_failures", ()
+        if source is not None:
+            query, params = query + " WHERE source=?", (source,)
+        with self.lock:
+            rows = self.conn.execute(query + " ORDER BY id DESC LIMIT ?", (*params, limit)).fetchall()
+        return [dict(row) for row in rows]
+
+    def last_source_failures(self):
+        """{source: newest failure row}, for status after a restart."""
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT source, ts, kind, exception, exit_code FROM source_failures WHERE id IN "
+                "(SELECT MAX(id) FROM source_failures GROUP BY source)").fetchall()
+        return {row["source"]: dict(row) for row in rows}
 
     # ---- agent token usage ---------------------------------------------
     def add_usage(self, job, tokens, ts=None):

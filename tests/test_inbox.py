@@ -2846,3 +2846,82 @@ class RefreshFailureTest(unittest.TestCase):
         h._send = lambda status, payload, *a: sent.update(payload=payload)
         h.do_GET()
         return sent["payload"]
+
+
+class SourceFailureRecordTest(unittest.TestCase):
+    """#17 acceptance 5: a failed source poll is kept in sqlite, not only in memory."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.config = config_module.load(None)
+        self.config.update(data_dir=self.tmp.name, notify_macos=False, repos=["good-night-oppie/MontClip"])
+        self.config["agent"]["review_skill"]["repo"] = ""
+        for name, source in self.config["sources"].items():
+            source["enabled"] = name == "github_assigned"
+        self.path = Path(self.tmp.name) / "t.sqlite3"
+        self.store = Store(self.path)
+        self.addCleanup(lambda: self.store.conn.close())
+        self.pipe = Pipeline(self.config, self.store)
+
+    def poll(self, run):
+        self.pipe.status["sources"].setdefault("github_assigned", {})["at"] = 0  # due now
+        with mock.patch.object(github.subprocess, "run", side_effect=run):
+            self.pipe.poll_sources()
+
+    @staticmethod
+    def gh_exit(code, stderr="HTTP 401: Bad credentials secret-remote-text"):
+        return lambda *a, **k: subprocess.CompletedProcess(a[0], code, "", stderr)
+
+    @staticmethod
+    def gh_timeout(*a, **k):
+        raise subprocess.TimeoutExpired(a[0], k.get("timeout", 120))
+
+    def test_timeout_is_recorded_with_source_kind_and_time(self):
+        before = time.time()
+        self.poll(self.gh_timeout)
+        rows = self.store.source_failures("github_assigned")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["source"], "github_assigned")
+        self.assertEqual(rows[0]["kind"], "timeout")
+        self.assertEqual(rows[0]["exception"], "TimeoutExpired")
+        self.assertIsNone(rows[0]["exit_code"])
+        self.assertGreaterEqual(rows[0]["ts"], before)
+
+    def test_nonzero_exit_is_recorded_without_stderr(self):
+        self.poll(self.gh_exit(1))
+        row = self.store.source_failures("github_assigned")[0]
+        self.assertEqual(row["kind"], "nonzero_exit")
+        self.assertEqual(row["exit_code"], 1)
+        self.assertEqual(row["exception"], "GitHubError")
+        self.assertNotIn("secret", json.dumps(row))
+        self.assertNotIn("401", json.dumps(row))
+
+    def test_other_errors_keep_only_their_type(self):
+        def broken(*a, **k):
+            return subprocess.CompletedProcess(a[0], 0, "{not json secret", "")
+        self.poll(broken)
+        row = self.store.source_failures("github_assigned")[0]
+        self.assertEqual((row["kind"], row["exception"]), ("error", "JSONDecodeError"))
+        self.assertNotIn("secret", json.dumps(row))
+
+    def test_record_survives_success_and_restart(self):
+        self.poll(self.gh_timeout)
+        self.poll(self.gh_exit(1))
+        ok = json.dumps({"items": []})
+        self.poll(lambda *a, **k: subprocess.CompletedProcess(a[0], 0, ok, ""))
+        self.assertTrue(self.pipe.status["sources"]["github_assigned"]["ok"])
+        self.assertEqual([r["kind"] for r in self.store.source_failures("github_assigned")], ["nonzero_exit", "timeout"])
+        last = self.pipe.status["sources"]["github_assigned"]["last_failure"]
+        self.assertEqual(last["kind"], "nonzero_exit")
+        # A restart reads the same database: the history and the last failure are still there.
+        self.store.conn.close()
+        self.store = Store(self.path)
+        restarted = Pipeline(self.config, self.store)
+        self.assertEqual(len(self.store.source_failures("github_assigned")), 2)
+        self.assertEqual(restarted.status["sources"]["github_assigned"]["last_failure"]["kind"], "nonzero_exit")
+
+    def test_old_records_are_pruned(self):
+        self.store.add_source_failure("github_assigned", "timeout", "TimeoutExpired", ts=time.time() - 40 * 86400)
+        self.poll(self.gh_timeout)
+        self.assertEqual(len(self.store.source_failures("github_assigned")), 1)

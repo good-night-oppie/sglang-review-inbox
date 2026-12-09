@@ -3131,6 +3131,68 @@ class SourceFailureRecordTest(unittest.TestCase):
             self.poll(lambda *a, **k: subprocess.CompletedProcess(a[0], 0, ok, ""))
             self.assertEqual(prune.call_count, 1, "at most once an hour")
 
+    # QQ review 6257815551: saving and retention are separate results.
+    FAIL_TEXT = "synthetic-trigger-failure-q7"
+
+    def fail_on(self, action):
+        self.store.conn.execute(f"CREATE TRIGGER fail_{action.lower()} BEFORE {action} ON source_failures "
+                                f"BEGIN SELECT RAISE(ABORT, '{self.FAIL_TEXT}'); END")
+        self.store.conn.commit()
+
+    def add_expired_row(self):
+        self.store.conn.execute("INSERT INTO source_failures (source, ts, kind, exception) "
+                                "VALUES ('slack', ?, 'error', 'X')", (time.time() - 40 * 86400,))
+        self.store.conn.commit()
+
+    def saved_rows_and_summary(self):
+        visible = self.everything_visible()
+        self.assertNotIn(self.FAIL_TEXT, json.dumps(visible, default=str))
+        return (self.pipe.status["sources"]["github_assigned"]["last_failure"]["saved"],
+                len(self.store.source_failures("github_assigned")),
+                visible["state"]["source_failures_24h"]["total"])
+
+    def test_failed_insert_is_unsaved_and_not_counted(self):
+        self.add_expired_row()
+        self.fail_on("INSERT")
+        self.poll(self.gh_exit(1))
+        self.assertEqual(self.saved_rows_and_summary(), (False, 0, 0))
+        self.assertFalse(self.pipe.status["source_failure_store"]["ok"])
+        self.assertNotIn("source_failure_prune", self.pipe.status, "retention itself worked")
+        self.assertEqual(len(self.store.source_failures("slack")), 0)
+
+    def test_failed_cleanup_keeps_the_saved_row_saved_and_counted(self):
+        self.add_expired_row()
+        self.fail_on("DELETE")
+        self.poll(self.gh_exit(1))
+        self.assertEqual(self.saved_rows_and_summary(), (True, 1, 1))
+        self.assertTrue(self.pipe.status["source_failure_store"]["ok"])
+        prune = self.pipe.status["source_failure_prune"]
+        self.assertEqual(set(prune), {"ok", "at", "exception"})
+        self.assertFalse(prune["ok"])
+        self.assertRegex(prune["exception"], r"^[A-Za-z_][A-Za-z0-9_]*$")
+        self.assertEqual(len(self.store.source_failures("slack")), 1, "the expired row waits for the next run")
+
+    def test_failed_cleanup_does_not_bypass_the_hourly_throttle(self):
+        self.fail_on("DELETE")
+        with mock.patch.object(self.store, "prune_source_failures", wraps=self.store.prune_source_failures) as prune:
+            self.poll(self.gh_exit(1))
+            self.poll(self.gh_exit(1))
+        self.assertEqual(prune.call_count, 1)
+        self.assertEqual(len(self.store.source_failures("github_assigned")), 2)
+
+    def test_next_successful_cleanup_clears_the_prune_error(self):
+        self.add_expired_row()
+        self.fail_on("DELETE")
+        self.poll(self.gh_exit(1))
+        self.assertFalse(self.pipe.status["source_failure_prune"]["ok"])
+        self.store.conn.execute("DROP TRIGGER fail_delete")
+        self.store.conn.commit()
+        self.pipe._source_pruned_at -= self.pipe.PRUNE_EVERY  # an hour later
+        self.poll(self.gh_exit(1))
+        self.assertNotIn("source_failure_prune", self.pipe.status)
+        self.assertEqual(self.store.source_failures("slack"), [])
+        self.assertEqual(self.saved_rows_and_summary(), (True, 2, 2))
+
     def test_summary_counts_by_source_kind_and_where(self):
         now = time.time()
         add = self.store.add_source_failure

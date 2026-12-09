@@ -18,7 +18,11 @@ JOB_URL = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/actions/runs/(\d+)/job/(\d+
 
 
 class GitHubError(RuntimeError):
-    pass
+    """details: whitelisted step/code fields for records (never remote text)."""
+
+    def __init__(self, *args, details=None):
+        super().__init__(*args)
+        self.details = dict(details or {})
 
 
 class GitHubWriteUnknown(GitHubError):
@@ -345,15 +349,15 @@ def submit_agent_review(repo, number, commit_id, body, comments=(), *, marker=No
             repo, number, commit_id, agent_review_body(commit_id, body, human_confirmed=human_confirmed), inline, marker, **options)
     except review_app.AppError as exc:
         error = GitHubWriteUnknown if exc.unknown else GitHubError
-        raise error(str(exc)) from None
+        raise error(str(exc), details=exc.details()) from None
 
 
 def reconcile_agent_review(repo, number, commit_id, marker, *, config=None):
     """Only remote actor + full head + persisted unique marker can resolve a claim."""
     try:
         return review_app.Client((config or {}).get("review_app", {})).reconcile(repo, number, commit_id, marker)
-    except review_app.AppError:
-        raise GitHubWriteUnknown("App review unresolved; readback required") from None
+    except review_app.AppError as exc:
+        raise GitHubWriteUnknown("App review unresolved; readback required", details=exc.details()) from None
 
 
 def submit_review(repo, number, commit_id, event, body, comments=()):

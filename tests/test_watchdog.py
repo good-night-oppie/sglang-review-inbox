@@ -1619,6 +1619,24 @@ class WatchdogLockTests(unittest.TestCase):
         m_pm2.assert_called()
         self.assertIn("stale lock taken over", self.text())
 
+    def test_takeover_line_names_previous_pid_start_and_reason(self):
+        """The takeover line is the only record of why a run was stuck: lock all its fields."""
+        def utc(ts):
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+        cases = [
+            (self.dead_pid(), int(time.time()) - 5, "process gone"),
+            (os.getpid(), int(time.time()) - watchdog.LOCK_STALE_SECONDS - 60,
+             f"older than {watchdog.LOCK_STALE_SECONDS}s"),
+        ]
+        self.assertEqual(watchdog.LOCK_STALE_SECONDS, 600)
+        for pid, since, reason in cases:
+            with self.subTest(reason=reason):
+                self.log.unlink(missing_ok=True)
+                self.hold(pid, since)
+                self.run_failing_recovery()
+                self.assertIn(f"stale lock taken over (pid {pid} since {utc(since)}, {reason})", self.text())
+
     def test_unreadable_lock_is_taken_over_only_when_old(self):
         self.lock.write_text("garbage", encoding="utf-8")
         _, m_pm2 = self.run_failing_recovery()

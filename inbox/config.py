@@ -171,6 +171,10 @@ DEFAULTS = {
     # Consecutive refresh failures on one card: the interval above doubles each
     # time up to max_seconds; at alert_after failures the card gets one alert.
     "refresh_backoff": {"max_seconds": 3600, "alert_after": 3},
+    # Optional local, non-sensitive names for repos in source failure records
+    # ("owner/repo": "mc"; lowercase letters, digits, _ and -). Without one, a
+    # record says only which call failed, never which repo.
+    "source_repo_aliases": {},
     "server": {"host": "127.0.0.1", "port": 8765},
 }
 

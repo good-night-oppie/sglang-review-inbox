@@ -350,14 +350,24 @@ class Pipeline:
             return "nonzero_exit", code if type(code) is int else None
         return "error", None
 
+    @staticmethod
+    def source_failure_where(exc):
+        """Repo and gh subcommand when known; never message text."""
+        details = getattr(exc, "details", None)
+        call = (details.get("where") if isinstance(details, dict) else None) or getattr(exc, "gh_where", None)
+        parts = [getattr(exc, "source_repo", None), call]
+        where = " ".join(p for p in parts if isinstance(p, str) and p)
+        return re.sub(r"[^A-Za-z0-9_./ -]", "", where)[:160]
+
     def record_source_failure(self, name, state, exc):
-        """Persist source, error type and time (#17). The in-memory note is
-        overwritten by the next success; this row and last_failure are not."""
+        """Persist source, error type, location and time (#17). The in-memory note
+        is overwritten by the next success; this row and last_failure are not."""
         kind, exit_code = self.source_failure_kind(exc)
-        failure = {"source": name, "ts": time.time(), "kind": kind,
-                   "exception": type(exc).__name__, "exit_code": exit_code}
+        failure = {"source": name, "ts": time.time(), "kind": kind, "exception": type(exc).__name__,
+                   "exit_code": exit_code, "location": self.source_failure_where(exc)}
         try:
-            self.store.add_source_failure(name, kind, failure["exception"], exit_code, ts=failure["ts"])
+            self.store.add_source_failure(name, kind, failure["exception"], exit_code, ts=failure["ts"],
+                                          location=failure["location"])
         except Exception:  # the record must never stop the poll loop
             pass
         state["last_failure"] = failure
@@ -770,9 +780,13 @@ class Pipeline:
         since = (datetime.now(timezone.utc) - timedelta(days=source_config["lookback_days"])).strftime("%Y-%m-%d")
         added = 0
         for repo in self.repos:
-            items = github.search_issues(
-                f"repo:{repo} is:pr is:open {qualifier}:{self.login} updated:>={since}"
-                + ("" if self.config.get("review_own_prs") else f" -author:{self.login}"))
+            try:
+                items = github.search_issues(
+                    f"repo:{repo} is:pr is:open {qualifier}:{self.login} updated:>={since}"
+                    + ("" if self.config.get("review_own_prs") else f" -author:{self.login}"))
+            except Exception as exc:
+                exc.source_repo = repo  # where it failed, for the source failure record
+                raise
             for item in items:
                 card, created = self.store.ensure_pr(repo, item["number"], requester={
                     "id": f"{source}:{repo}#{item['number']}", "source": source,

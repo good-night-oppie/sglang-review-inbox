@@ -29,6 +29,15 @@ active (pid X since T); skipped" and counts nothing; a run that finds a record
 left behind logs "previous run ended without finishing (pid X since T)". A
 stuck run therefore repeats one pid in the skip lines, while runs that never
 finish leave a new pid each time.
+
+If this run cannot set up its own lock (the file cannot be opened, locked or
+written), that is not another run holding it: main() logs the fixed reason
+code lock_init_failed with the error type only, skips the check without any
+recovery, and exits with EXIT_LOCK_INIT_FAILED (4).
+
+Exit codes: 0 healthy, recovered, or skipped because another run holds the
+lock; 1 recovery failed; 3 service fine but state not saved; 4 run lock could
+not be set up (nothing checked).
 """
 import errno
 import json
@@ -64,6 +73,8 @@ READY_INTERVAL = 5
 PROBE_TIMEOUT = 20  # one dashboard request
 STATE_SAVE_FAILED = "state_save_failed"
 EXIT_STATE_NOT_SAVED = 3
+LOCK_INIT_FAILED = "lock_init_failed"
+EXIT_LOCK_INIT_FAILED = 4
 LOCK_NAME = "watchdog.lock"
 # Windows byte-range locks are mandatory, so lock one byte well past the
 # "pid start" record: other runs can still read who holds the lock.
@@ -91,6 +102,10 @@ _SUPPORTED_BANNER_RE = re.compile(
     r")$"
 )
 _WIN_PIPE_EOF_ERRORS = frozenset({109, 38})  # ERROR_BROKEN_PIPE (109), ERROR_HANDLE_EOF (38)
+
+
+class LockInitError(Exception):
+    """This run could not set up its own lock; carries the underlying error type only."""
 
 
 class Pm2OutputTooLargeError(ValueError):
@@ -679,6 +694,8 @@ def _holder(fd):
 def acquire_lock():
     """An open fd holding the run lock, or None if another run holds it.
 
+    Raises LockInitError if this run cannot set up the lock itself (open, lock
+    or record write failed); callers must not treat that as contention.
     The lock is an OS lock tied to this process: it lasts until release_lock()
     or until the process exits, crashes or is killed. Nothing here takes over
     or deletes another run's lock."""
@@ -689,8 +706,7 @@ def acquire_lock():
     try:
         fd = os.open(_lock_path(), os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
     except OSError as exc:
-        log(f"cannot open {LOCK_NAME} ({exc.__class__.__name__}); skipped")
-        return None
+        raise LockInitError(exc.__class__.__name__) from None
     try:
         if not _os_trylock(fd):
             log(f"previous run still active ({_holder(fd)}); skipped")
@@ -703,9 +719,8 @@ def acquire_lock():
         os.write(fd, f"{os.getpid()} {time.time():.3f}".encode("ascii"))
         os.ftruncate(fd, os.lseek(fd, 0, os.SEEK_CUR))
     except OSError as exc:
-        log(f"cannot use {LOCK_NAME} ({exc.__class__.__name__}); skipped")
         os.close(fd)  # closing drops our OS lock, if we had it
-        return None
+        raise LockInitError(exc.__class__.__name__) from None
     return fd
 
 
@@ -726,9 +741,13 @@ def release_lock(fd):
 
 
 def main():
-    lock = acquire_lock()
+    try:
+        lock = acquire_lock()
+    except LockInitError as exc:
+        log(f"run lock not initialised ({LOCK_INIT_FAILED}: {exc}); check skipped")
+        return EXIT_LOCK_INIT_FAILED
     if lock is None:
-        return 0
+        return 0  # another run holds the lock: a normal skip
     try:
         return _run()
     finally:

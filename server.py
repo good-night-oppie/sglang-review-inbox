@@ -67,7 +67,26 @@ def card_summary(card, agent_merged=frozenset()):
     summary["merge_ready"] = card["stage"] == "approved" and bool(card["decision"].get("merge_ready"))
     summary["merge_notes"] = card["decision"].get("merge_notes", []) if summary["merge_ready"] else []
     summary["review_stale"] = bool(card["review_head"]) and card["review_head"] != card["head_sha"]
+    summary["refresh_failure"] = refresh_failure(card)
     return summary
+
+
+# Adapter steps of the App review publisher; a failure there is a failed publish.
+PUBLISH_STEPS = frozenset({"identity", "get_pull", "list_reviews", "submit_review"})
+
+
+def refresh_failure(card):
+    """None while the card is only waiting; a record while its refreshes keep failing (#17)."""
+    decision = card["decision"] or {}
+    failures = decision.get("refresh_failures") or 0
+    if not failures:
+        return None
+    error = decision.get("refresh_error") or {}
+    return {"failures": failures, "since": decision.get("refresh_failing_since"),
+            "step": error.get("step", ""), "code": error.get("code", ""),
+            "plugin_code": error.get("plugin_code", ""), "exception": error.get("exception", ""),
+            "publish": error.get("step") in PUBLISH_STEPS, "alert": bool(decision.get("refresh_alerted")),
+            "next_retry_at": decision.get("refresh_next_at")}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -128,6 +147,8 @@ class Handler(BaseHTTPRequestHandler):
                 "review_max_age_days": pipeline.config["sources"]["slack"]["review_max_age_days"],
                 "policy": {k: v for k, v in pipeline.policy.items() if k.startswith(("auto_", "slack_"))},
                 "cards": cards,
+                # cards whose refresh (or publish) keeps failing, as opposed to just waiting
+                "refresh_failing": [dict(c["refresh_failure"], key=c["key"]) for c in cards if c["refresh_failure"]],
                 # Chinese for the agent text that shows up in list rows (stage reasons)
                 "zh": store.translations([c["verdict_reason"] for c in cards]),
                 # only workspaces still connected; an unbound one's messages drop out

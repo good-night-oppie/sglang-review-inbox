@@ -2967,3 +2967,334 @@ class RefreshFailureTest(unittest.TestCase):
         h._send = lambda status, payload, *a: sent.update(payload=payload)
         h.do_GET()
         return sent["payload"]
+
+
+class SourceFailureRecordTest(unittest.TestCase):
+    """#17 acceptance 5: a failed source poll is kept in sqlite, not only in memory."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.config = config_module.load(None)
+        self.config.update(data_dir=self.tmp.name, notify_macos=False, repos=["good-night-oppie/MontClip"])
+        self.config["agent"]["review_skill"]["repo"] = ""
+        for name, source in self.config["sources"].items():
+            source["enabled"] = name == "github_assigned"
+        self.path = Path(self.tmp.name) / "t.sqlite3"
+        self.store = Store(self.path)
+        self.addCleanup(lambda: self.store.conn.close())
+        self.pipe = Pipeline(self.config, self.store)
+
+    def poll(self, run):
+        self.pipe.status["sources"].setdefault("github_assigned", {})["at"] = 0  # due now
+        with mock.patch.object(github.subprocess, "run", side_effect=run):
+            self.pipe.poll_sources()
+
+    @staticmethod
+    def gh_exit(code, stderr="HTTP 401: Bad credentials secret-remote-text"):
+        return lambda *a, **k: subprocess.CompletedProcess(a[0], code, "", stderr)
+
+    @staticmethod
+    def gh_timeout(*a, **k):
+        raise subprocess.TimeoutExpired(a[0], k.get("timeout", 120))
+
+    def test_timeout_is_recorded_with_source_kind_and_time(self):
+        before = time.time()
+        self.poll(self.gh_timeout)
+        rows = self.store.source_failures("github_assigned")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["source"], "github_assigned")
+        self.assertEqual(rows[0]["kind"], "timeout")
+        self.assertEqual(rows[0]["exception"], "TimeoutExpired")
+        self.assertIsNone(rows[0]["exit_code"])
+        self.assertGreaterEqual(rows[0]["ts"], before)
+
+    def test_nonzero_exit_is_recorded_without_stderr(self):
+        self.poll(self.gh_exit(1))
+        row = self.store.source_failures("github_assigned")[0]
+        self.assertEqual(row["kind"], "nonzero_exit")
+        self.assertEqual(row["exit_code"], 1)
+        self.assertEqual(row["exception"], "GitHubError")
+        self.assertNotIn("secret", json.dumps(row))
+        self.assertNotIn("401", json.dumps(row))
+
+    def test_other_errors_keep_only_their_type(self):
+        def broken(*a, **k):
+            return subprocess.CompletedProcess(a[0], 0, "{not json secret", "")
+        self.poll(broken)
+        row = self.store.source_failures("github_assigned")[0]
+        self.assertEqual((row["kind"], row["exception"]), ("error", "JSONDecodeError"))
+        self.assertNotIn("secret", json.dumps(row))
+
+    def test_record_survives_success_and_restart(self):
+        self.poll(self.gh_timeout)
+        self.poll(self.gh_exit(1))
+        ok = json.dumps({"items": []})
+        self.poll(lambda *a, **k: subprocess.CompletedProcess(a[0], 0, ok, ""))
+        self.assertTrue(self.pipe.status["sources"]["github_assigned"]["ok"])
+        self.assertEqual([r["kind"] for r in self.store.source_failures("github_assigned")], ["nonzero_exit", "timeout"])
+        last = self.pipe.status["sources"]["github_assigned"]["last_failure"]
+        self.assertEqual(last["kind"], "nonzero_exit")
+        # A restart reads the same database: the history and the last failure are still there.
+        self.store.conn.close()
+        self.store = Store(self.path)
+        restarted = Pipeline(self.config, self.store)
+        self.assertEqual(len(self.store.source_failures("github_assigned")), 2)
+        self.assertEqual(restarted.status["sources"]["github_assigned"]["last_failure"]["kind"], "nonzero_exit")
+
+    SYNTH_REPO = "synth-owner-q7/private-repo-q7"
+    SYNTH_MARK = "SYNTH-STDERR-MARK-5e2b"
+
+    def synth_failures(self, aliases=None):
+        self.config["repos"] = [self.SYNTH_REPO]
+        self.config["source_repo_aliases"] = aliases or {}
+        self.pipe = Pipeline(self.config, self.store)
+        self.poll(self.gh_timeout)
+        self.poll(self.gh_exit(1, stderr=f"HTTP 404: repos/{self.SYNTH_REPO}/pulls/123 {self.SYNTH_MARK}"))
+
+    def everything_visible(self):
+        import server
+        sent = {}
+        h = server.Handler.__new__(server.Handler)
+        h.path = "/api/state"
+        h.headers = {"Host": "127.0.0.1"}
+        h.server = SimpleNamespace(app={"store": self.store, "pipeline": self.pipe}, tailnet=None)
+        h._send = lambda status, payload, *a: sent.update(payload=payload)
+        h.do_GET()
+        rows = [list(row) for row in self.store.conn.execute("SELECT * FROM source_failures")]
+        return {"status": self.pipe.status, "state": sent["payload"]["status"],
+                "summary": self.store.source_failure_summary(), "rows": rows}
+
+    def test_location_is_a_fixed_call_site_label_not_argv(self):
+        self.synth_failures()
+        rows = self.store.source_failures("github_assigned")
+        self.assertEqual([r["location"] for r in rows], ["search_issues", "search_issues"])
+        by = self.store.source_failure_summary()["by"]
+        self.assertEqual({(b["kind"], b["where"], b["count"]) for b in by},
+                         {("timeout", "search_issues", 1), ("nonzero_exit", "search_issues", 1)})
+        for name, value in self.everything_visible().items():
+            text = json.dumps(value, ensure_ascii=False, default=str)
+            for secret in ("synth-owner-q7", "private-repo-q7", "search/issues", "pulls/123", self.SYNTH_MARK):
+                self.assertNotIn(secret, text, f"{secret} in {name}")
+
+    def test_repo_alias_comes_only_from_config(self):
+        self.synth_failures(aliases={self.SYNTH_REPO: "mc"})
+        self.assertEqual({r["location"] for r in self.store.source_failures()}, {"mc:search_issues"})
+        self.store.conn.execute("DELETE FROM source_failures")
+        self.synth_failures(aliases={self.SYNTH_REPO: "Not/Safe alias"})
+        self.assertEqual({r["location"] for r in self.store.source_failures()}, {"search_issues"})
+
+    def test_uncontrolled_location_is_never_stored(self):
+        self.store.add_source_failure("github_assigned", "timeout", "TimeoutExpired", location=self.SYNTH_REPO)
+        self.assertEqual(self.store.source_failures()[0]["location"], "")
+
+    def test_earlier_location_values_are_cleared_on_open(self):
+        self.store.conn.execute("INSERT INTO source_failures (source, ts, kind, exception, location) VALUES "
+                                "('github_assigned', ?, 'timeout', 'TimeoutExpired', ?), "
+                                "('github_assigned', ?, 'timeout', 'TimeoutExpired', 'search_issues')",
+                                (time.time(), self.SYNTH_REPO + " api search/issues", time.time()))
+        self.store.conn.commit()
+        self.store.conn.close()
+        self.store = Store(self.path)
+        self.assertEqual(sorted(r["location"] for r in self.store.source_failures()), ["", "search_issues"])
+        self.assertEqual(self.store.source_failure_summary()["total"], 2, "rows and counts are kept")
+
+    def test_store_failure_is_visible_and_polling_continues(self):
+        self.config["sources"]["github_mentions"]["enabled"] = True
+        self.pipe = Pipeline(self.config, self.store)
+        self.pipe.status["sources"].setdefault("github_mentions", {})["at"] = 0
+        import sqlite3
+        boom = sqlite3.OperationalError(f"disk I/O error {self.SYNTH_MARK}")
+        with mock.patch.object(self.store, "add_source_failure", side_effect=boom) as add:
+            self.poll(self.gh_exit(1))
+        self.assertEqual(add.call_count, 2, "the next source is still polled after a failed save")
+        for name in ("github_assigned", "github_mentions"):
+            state = self.pipe.status["sources"][name]
+            self.assertFalse(state["ok"])
+            self.assertFalse(state["last_failure"]["saved"])
+        signal = self.pipe.status["source_failure_store"]
+        self.assertEqual((signal["ok"], signal["exception"], signal["unsaved"]), (False, "OperationalError", 2))
+        self.assertNotIn(self.SYNTH_MARK, json.dumps(self.everything_visible(), default=str))
+        self.poll(self.gh_exit(1))
+        self.assertTrue(self.pipe.status["sources"]["github_assigned"]["last_failure"]["saved"])
+        self.assertTrue(self.pipe.status["source_failure_store"]["ok"])
+
+    def test_retention_runs_on_normal_polls_at_most_hourly(self):
+        old = time.time() - 40 * 86400
+        self.store.conn.execute("INSERT INTO source_failures (source, ts, kind, exception) "
+                                "VALUES ('slack', ?, 'error', 'X')", (old,))
+        self.store.conn.commit()
+        ok = json.dumps({"items": []})
+        with mock.patch.object(self.store, "prune_source_failures", wraps=self.store.prune_source_failures) as prune:
+            self.poll(lambda *a, **k: subprocess.CompletedProcess(a[0], 0, ok, ""))
+            self.assertEqual(self.store.source_failures(), [], "a successful poll prunes too")
+            self.poll(lambda *a, **k: subprocess.CompletedProcess(a[0], 0, ok, ""))
+            self.assertEqual(prune.call_count, 1, "at most once an hour")
+
+    # QQ review 6257815551: saving and retention are separate results.
+    FAIL_TEXT = "synthetic-trigger-failure-q7"
+
+    def fail_on(self, action):
+        self.store.conn.execute(f"CREATE TRIGGER fail_{action.lower()} BEFORE {action} ON source_failures "
+                                f"BEGIN SELECT RAISE(ABORT, '{self.FAIL_TEXT}'); END")
+        self.store.conn.commit()
+
+    def add_expired_row(self):
+        self.store.conn.execute("INSERT INTO source_failures (source, ts, kind, exception) "
+                                "VALUES ('slack', ?, 'error', 'X')", (time.time() - 40 * 86400,))
+        self.store.conn.commit()
+
+    def count_deletes(self, fail):
+        """A row trigger on the real connection that counts DELETE executions
+        (one expired row, so one call per DELETE) and optionally makes them fail."""
+        deletes = getattr(self, "_deletes", None) or []
+        self._deletes = deletes
+        self.store.conn.create_function("note_delete", 0, lambda: deletes.append(1))
+        self.store.conn.execute("DROP TRIGGER IF EXISTS count_delete")
+        abort = f"SELECT RAISE(ABORT, '{self.FAIL_TEXT}'); " if fail else ""
+        self.store.conn.execute("CREATE TRIGGER count_delete BEFORE DELETE ON source_failures "
+                                f"BEGIN SELECT note_delete(); {abort}END")
+        self.store.conn.commit()
+        return deletes
+
+    def saved_rows_and_summary(self, source="github_assigned"):
+        """saved flag, stored rows, Store 24h count and /api/state 24h count for one source."""
+        visible = self.everything_visible()
+        self.assertNotIn(self.FAIL_TEXT, json.dumps(visible, default=str))
+        def counted(summary):
+            return sum(b["count"] for b in summary["by"] if b["source"] == source)
+        return (self.pipe.status["sources"][source]["last_failure"]["saved"],
+                len(self.store.source_failures(source)),
+                counted(self.store.source_failure_summary()),
+                counted(visible["state"]["source_failures_24h"]))
+
+    def test_failed_insert_is_unsaved_and_not_counted(self):
+        self.config["sources"]["github_mentions"]["enabled"] = True
+        self.pipe = Pipeline(self.config, self.store)
+        self.pipe.status["sources"].setdefault("github_mentions", {})["at"] = 0
+        self.add_expired_row()
+        self.fail_on("INSERT")
+        self.poll(self.gh_exit(1))
+        for source in ("github_assigned", "github_mentions"):  # polling continued to the next source
+            self.assertEqual(self.saved_rows_and_summary(source), (False, 0, 0, 0), source)
+        store = self.pipe.status["source_failure_store"]
+        self.assertEqual((store["ok"], store["unsaved"]), (False, 2))
+        self.assertNotIn("source_failure_prune", self.pipe.status, "retention itself worked")
+        self.assertEqual(self.store.source_failures("slack"), [])
+
+    def test_failed_cleanup_keeps_the_saved_row_saved_and_counted(self):
+        self.add_expired_row()
+        self.fail_on("DELETE")
+        self.poll(self.gh_exit(1))
+        self.assertEqual(self.saved_rows_and_summary(), (True, 1, 1, 1))
+        self.assertTrue(self.pipe.status["source_failure_store"]["ok"])
+        prune = self.pipe.status["source_failure_prune"]
+        self.assertEqual(set(prune), {"ok", "at", "exception"})
+        self.assertFalse(prune["ok"])
+        self.assertRegex(prune["exception"], r"^[A-Za-z_][A-Za-z0-9_]*$")
+        self.assertEqual(len(self.store.source_failures("slack")), 1, "the expired row waits for the next run")
+
+    def test_failed_cleanup_does_not_bypass_the_hourly_throttle(self):
+        self.add_expired_row()
+        deletes = self.count_deletes(fail=True)
+        self.poll(self.gh_exit(1))
+        self.poll(self.gh_exit(1))
+        self.assertEqual(len(deletes), 1, "one DELETE in the hour, failures included")
+        self.assertEqual(self.saved_rows_and_summary(), (True, 2, 2, 2))
+
+    def test_next_successful_cleanup_clears_the_prune_error(self):
+        self.add_expired_row()
+        deletes = self.count_deletes(fail=True)
+        self.poll(self.gh_exit(1))
+        self.assertEqual(len(deletes), 1)
+        self.assertFalse(self.pipe.status["source_failure_prune"]["ok"])
+        self.count_deletes(fail=False)  # DELETE works again; still counted
+        later = time.time() + self.pipe.PRUNE_EVERY + 1
+        with mock.patch("time.time", return_value=later):
+            self.poll(self.gh_exit(1))
+            self.assertEqual(len(deletes), 2, "the next DELETE runs only after the hour")
+            self.assertNotIn("source_failure_prune", self.pipe.status)
+            self.assertEqual(self.store.source_failures("slack"), [])
+            self.assertEqual(self.saved_rows_and_summary(), (True, 2, 2, 2))
+
+    def test_summary_counts_by_source_kind_and_where(self):
+        now = time.time()
+        add = self.store.add_source_failure
+        add("github_assigned", "timeout", "TimeoutExpired", ts=now - 10, location="mc:search_issues")
+        add("github_assigned", "timeout", "TimeoutExpired", ts=now - 20, location="mc:search_issues")
+        add("github_assigned", "nonzero_exit", "GitHubError", 1, ts=now - 30, location="mc:search_issues")
+        add("slack", "error", "RuntimeError", ts=now - 40)
+        summary = self.store.source_failure_summary(now=now)
+        self.assertEqual(summary["total"], 4)
+        self.assertEqual(summary["window_seconds"], 86400)
+        self.assertEqual(summary["by"], [
+            {"source": "github_assigned", "kind": "timeout", "where": "mc:search_issues", "count": 2},
+            {"source": "github_assigned", "kind": "nonzero_exit", "where": "mc:search_issues", "count": 1},
+            {"source": "slack", "kind": "error", "where": "", "count": 1}])
+
+    def test_summary_window_is_the_last_24_hours(self):
+        now = 1_800_000_000.0
+        add = self.store.add_source_failure
+        add("github_assigned", "timeout", "TimeoutExpired", ts=now - 86400)          # exactly 24 h: inside
+        add("github_assigned", "timeout", "TimeoutExpired", ts=now - 86400 - 0.5)    # just outside
+        add("github_assigned", "timeout", "TimeoutExpired", ts=now - 3 * 86400)
+        summary = self.store.source_failure_summary(now=now)
+        self.assertEqual(summary["total"], 1)
+        self.assertEqual(summary["by"][0]["count"], 1)
+        self.assertEqual(self.store.source_failure_summary(now=now + 1)["total"], 0)
+
+    def test_state_api_shows_the_24h_summary(self):
+        import server
+        self.poll(self.gh_timeout)
+        sent = {}
+        h = server.Handler.__new__(server.Handler)
+        h.path = "/api/state"
+        h.headers = {"Host": "127.0.0.1"}
+        h.server = SimpleNamespace(app={"store": self.store, "pipeline": self.pipe}, tailnet=None)
+        h._send = lambda status, payload, *a: sent.update(payload=payload)
+        h.do_GET()
+        summary = sent["payload"]["status"]["source_failures_24h"]
+        self.assertEqual(summary["total"], 1)
+        self.assertEqual(summary["by"][0]["kind"], "timeout")
+        self.assertNotIn("source_failures_24h", self.pipe.status, "a read-only view, not pipeline state")
+
+    def test_an_earlier_table_without_location_is_migrated(self):
+        self.store.conn.close()
+        path = Path(self.tmp.name) / "old.sqlite3"
+        import sqlite3
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE source_failures (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, "
+                     "ts REAL NOT NULL, kind TEXT NOT NULL, exception TEXT NOT NULL, exit_code INTEGER)")
+        conn.execute("INSERT INTO source_failures (source, ts, kind, exception) VALUES ('slack', ?, 'error', 'X')",
+                     (time.time(),))
+        conn.commit()
+        conn.close()
+        self.store = Store(path)
+        self.assertEqual(self.store.source_failures()[0]["location"], "")
+        self.assertEqual(self.store.source_failure_summary()["total"], 1)
+
+    def test_source_note_and_state_never_carry_stderr(self):
+        import server
+        mark = "SYNTH-STDERR-MARK-c41d"
+        self.poll(self.gh_exit(1, stderr=f"HTTP 401: Bad credentials {mark}"))
+        state = self.pipe.status["sources"]["github_assigned"]
+        self.assertEqual(state["note"], "failed: nonzero_exit (exit 1, GitHubError)")
+        self.poll(self.gh_timeout)
+        self.assertEqual(self.pipe.status["sources"]["github_assigned"]["note"], "failed: timeout (TimeoutExpired)")
+        self.poll(self.gh_exit(1, stderr=f"HTTP 401: Bad credentials {mark}"))
+        sent = {}
+        h = server.Handler.__new__(server.Handler)
+        h.path = "/api/state"
+        h.headers = {"Host": "127.0.0.1"}
+        h.server = SimpleNamespace(app={"store": self.store, "pipeline": self.pipe}, tailnet=None)
+        h._send = lambda status, payload, *a: sent.update(payload=payload)
+        h.do_GET()
+        for value in (self.pipe.status, sent["payload"], self.store.source_failures()):
+            text = json.dumps(value, ensure_ascii=False, default=str)
+            self.assertNotIn(mark, text)
+            self.assertNotIn("Bad credentials", text)
+
+    def test_old_records_are_pruned(self):
+        self.store.add_source_failure("github_assigned", "timeout", "TimeoutExpired", ts=time.time() - 40 * 86400)
+        self.poll(self.gh_timeout)
+        self.assertEqual(len(self.store.source_failures("github_assigned")), 1)
